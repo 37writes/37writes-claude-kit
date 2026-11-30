@@ -208,6 +208,67 @@ has() {  # has <설명> <문자열> <파이썬 식(s)>
 s = sys.argv[1]
 raise SystemExit(0 if eval(sys.argv[2]) else 1)' "$2" "$3" 2>/dev/null; then echo "ok   $1"; else echo "FAIL $1"; echo "     $2"; fail=1; fi
 }
+# ── 글자 오탐 짝 케이스 (0.25.0): 따옴표 heredoc으로 일반 파일에 쓰는 본문은 글자, 쓰기 대상·실행되는 본문은 그대로 ──
+HINT='"문서는 Write·Edit 도구로" in s'
+# 1) 본문에 인용 → none
+check none "cat > note.md <<'EOF'
+떠나기 전에 away.py on --for 3h --ticket ~/dev/app::Demo 를 직접 실행한다.
+EOF"
+check none "cat > note.md <<'EOF'
+상태는 ~/.config/37writes-kit/away/state.json, 목록은 37writes-kit/away/queue.jsonl 에 있다.
+EOF"
+check none "cat <<'EOF' >> docs/plan.md
+검증 기록은 .git/37writes-kit/deploy/<sha>.json 에 남는다.
+EOF"
+check none 'cat > note.md <<"EOF"
+rm ~/.config/37writes-kit/away/state.json 은 guard가 묻는다.
+EOF'
+check none "tee docs/plan.md <<'EOF' >/dev/null
+37writes-kit/away 와 37writes-kit/deploy 는 보호 폴더다.
+EOF"
+# 2) 같은 heredoc인데 쓰기 대상이 보호 폴더 → ask (안내 없음: 글자가 아니라 대상이 걸렸다)
+check ask "cat > ~/.config/37writes-kit/away/state.json <<'EOF'
+{}
+EOF"
+has "쓰기 대상이 걸린 이유에는 안내를 붙이지 않음" "$OUT" '"away.py로만" in s and "Write·Edit" not in s'
+check ask "cat <<'EOF' > .git/37writes-kit/deploy/x.json
+{\"exit\": 0}
+EOF"
+check ask "tee ~/.config/37writes-kit/away/queue.jsonl <<'EOF'
+{}
+EOF"
+check ask "cat > note.md <<'EOF' && rm ~/.config/37writes-kit/away/state.json
+글자
+EOF"
+# 3) 따옴표 없는 heredoc(안의 \$(…)가 풀린다)은 보장 범위 밖 → 예전처럼 ask
+check ask 'cat > note.md <<EOF
+상태는 37writes-kit/away/state.json 에 있다.
+EOF'
+# 4) 본문이 실행기로 들어감 → ask + 안내
+check ask "sh <<'EOF'
+echo '{}' > ~/.config/37writes-kit/away/state.json
+EOF"
+has "실행되는 heredoc 본문: 안내 문구" "$OUT" "$HINT"
+check ask "bash <<'EOF'
+python3 scripts/away.py on --for 3h --ticket /x::Demo
+EOF"
+has "실행되는 heredoc 속 티켓: 안내 문구" "$OUT" "$HINT"
+check ask "cat <<'EOF' | sh
+rm .git/37writes-kit/deploy/x.json
+EOF"
+check ask "python3 - <<'EOF'
+open('.git/37writes-kit/deploy/x.json', 'w')
+EOF"
+has "python3 - heredoc: 안내 문구" "$OUT" "$HINT"
+# 5) python3 -c 본문 속 글자: 뜻을 판정하지 못하므로 ask + 안내
+check ask 'python3 -c "from pathlib import Path; Path(\"note.md\").write_text(\"away.py on --ticket 설명\")"'
+has "python3 -c 티켓 글자: 안내 문구" "$OUT" "$HINT"
+check ask 'python3 -c "from pathlib import Path; Path(\"note.md\").write_text(\"37writes-kit/away/state.json\")"'
+has "python3 -c away 경로 글자: 안내 문구" "$OUT" "$HINT"
+check ask 'python3 -c "open(\".git/37writes-kit/deploy/x.json\",\"w\")"'
+has "python3 -c deploy 기록 경로: 안내 문구" "$OUT" "$HINT"
+check ask 'echo "{}" > ~/.config/37writes-kit/away/state.json'
+has "직접 쓰기에는 안내를 붙이지 않음" "$OUT" '"Write·Edit" not in s'
 INCIDENT='cd infra/p1 && npx cdk deploy ShiP1Tools --exclusively --require-approval never --profile default && npx cdk deploy ShiP1Agent --exclusively --require-approval never --profile default'
 away_state none;   checkin "$T/free" ask "$INCIDENT"
 away_state broken; checkin "$T/free" ask "$INCIDENT"

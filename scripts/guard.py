@@ -91,11 +91,13 @@ def command_words(segment):
 
 class Seg:
     """실행 단위 하나. words: 따옴표를 벗긴 단어, raw: 원문, heredocs: 본문들, piped: 출력이 다음으로 파이프,
-    redirect: 따옴표 밖 `>`가 있음, nested: 중첩 실행($(…), ( … ), sh -c, 셸 heredoc) 안, prev: 파이프로 이어진 앞 세그먼트."""
+    redirect: 따옴표 밖 `>`가 있음, nested: 중첩 실행($(…), ( … ), sh -c, 셸 heredoc) 안, prev: 파이프로 이어진 앞 세그먼트,
+    quoted: heredocs와 같은 순서로, 그 heredoc의 구분자가 따옴표였는가 (`<<'EOF'`: 본문 안의 $(…)·변수가 풀리지 않는다)."""
 
-    def __init__(self, words, raw, heredocs, piped=False, redirect=False, nested=False, prev=None):
+    def __init__(self, words, raw, heredocs, piped=False, redirect=False, nested=False, prev=None, quoted=None):
         self.words, self.raw, self.heredocs = words, raw, heredocs
         self.piped, self.redirect, self.nested, self.prev = piped, redirect, nested, prev
+        self.quoted = [] if quoted is None else quoted
         self.feeds_exec = False
 
     def text(self):
@@ -107,7 +109,7 @@ def _scan(text, i, stop, nested, depth, out):
     if depth > 8:
         raise ValueError("중첩이 너무 깊다")
     n = len(text)
-    state = {"words": [], "word": None, "start": i, "docs": [], "has_doc": False, "redirect": False, "last": None}
+    state = {"words": [], "word": None, "start": i, "docs": [], "quoted": [], "has_doc": False, "redirect": False, "last": None}
     pending = []
 
     def add(chars):
@@ -125,12 +127,12 @@ def _scan(text, i, stop, nested, depth, out):
         last = state["last"]
         if state["words"] or state["has_doc"]:
             seg = Seg(state["words"], text[state["start"]:j], state["docs"], piped, state["redirect"], nested,
-                      last if last is not None and last.piped else None)
+                      last if last is not None and last.piped else None, state["quoted"])
             out.append(seg)
             state["last"] = seg
         elif not piped:
             state["last"] = None
-        state.update(words=[], docs=[], has_doc=False, redirect=False)
+        state.update(words=[], docs=[], quoted=[], has_doc=False, redirect=False)
 
     def substitution(k):
         """text[k]가 `$(`의 `$`거나 백틱. 안쪽을 해석하고 끝 다음 위치."""
@@ -193,7 +195,7 @@ def _scan(text, i, stop, nested, depth, out):
         elif c == "\n":
             end_seg(i)
             i += 1
-            for delim, strip, docs in pending:
+            for delim, strip, docs, marks, mark in pending:
                 body = []
                 while i <= n:
                     j = text.find("\n", i)
@@ -204,6 +206,7 @@ def _scan(text, i, stop, nested, depth, out):
                         break
                     body.append(line)
                 docs.append("\n".join(body))
+                marks.append(mark)
             pending.clear()
             i = min(i, n)
             state["start"] = i
@@ -247,7 +250,7 @@ def _scan(text, i, stop, nested, depth, out):
                 i += 1 if strip else 0
                 while i < n and text[i] in " \t":
                     i += 1
-                delim = []
+                delim, mark = [], False
                 while i < n and text[i] not in " \t\n;&|<>()":
                     if text[i] in "'\"":
                         j = text.find(text[i], i + 1)
@@ -255,11 +258,14 @@ def _scan(text, i, stop, nested, depth, out):
                             raise ValueError("닫히지 않은 따옴표")
                         delim.append(text[i + 1:j])
                         i = j + 1
+                        mark = True
                     else:
-                        i += 1 if text[i] == "\\" and i + 1 < n else 0
+                        if text[i] == "\\" and i + 1 < n:
+                            i += 1
+                            mark = True
                         delim.append(text[i])
                         i += 1
-                pending.append(("".join(delim), strip, state["docs"]))
+                pending.append(("".join(delim), strip, state["docs"], state["quoted"], mark))
                 state["has_doc"] = True
             else:
                 i += 1
@@ -480,20 +486,54 @@ def push_reasons(segs, cwd):
 
 DEPLOY_RECORDS = re.compile(r"37writes-kit[/\\]+deploy")
 READ_ONLY = {"cat", "ls", "grep", "rg", "head", "tail", "wc", "jq", "less"}
+INLINE_CODE = re.compile(r"(python[\d.]*|py|node|ruby|perl|osascript)")
+WRITE_HINT = " (글 속의 경로·명령을 적으려던 것이면: 문서는 Write·Edit 도구로 쓴다)"
 
 
-def record_reasons(segs):
-    """자동 배포 검증 기록 폴더를 deploy_gate.py 밖에서 건드리는 명령 (위조 방지, best-effort). 리다이렉트 없는 읽기는 통과."""
+def judged_text(seg):
+    """보호 경로·티켓 판정에 쓸 글자. 따옴표 heredoc(`<<'EOF'`)의 본문이 실행기로 들어가지 않으면(`cat > 파일`처럼 인자가
+    실행되지 않는 명령이고 출력이 셸로 가지 않음) 본문은 파일에 쓰는 글자다 → 빼고 명령 단어와 쓰기 대상(원문)만 본다.
+    따옴표 없는 heredoc(안의 $(…)가 풀린다)과 `sh <<EOF`·`python3 -c` 등 실행되는 본문은 그대로 넣는다."""
+    if not seg.heredocs:
+        return seg.raw
+    plain = no_exec(seg)
+    marks = list(seg.quoted) + [False] * len(seg.heredocs)
+    return seg.raw + "".join("\n" + body for body, mark in zip(seg.heredocs, marks) if not (plain and mark))
+
+
+def runs_body(seg):
+    """글자가 코드로 실행되는 세그먼트인가: 중첩 실행, 실행기로 들어가는 heredoc, 인터프리터·셸의 `-c`·`-e`·`-`.
+    여기서 걸린 것은 문서를 쓰려던 글자일 수 있어 (임의 코드의 뜻은 판정하지 못한다) 이유에 안내를 붙인다."""
+    if seg.nested or (seg.heredocs and not no_exec(seg)):
+        return True
+    words = strip_wrappers(list(seg.words))
+    name = os.path.basename(words[0]) if words else ""
+    return bool((name in SHELLS or INLINE_CODE.fullmatch(name))
+                and any(w == "-" or re.fullmatch(r"-[a-zA-Z]*[ce]", w) for w in words[1:]))
+
+
+def hinted(reason, seg):
+    return reason + (WRITE_HINT if runs_body(seg) else "")
+
+
+def path_reasons(segs, pattern, owner, reason):
+    """보호 폴더(pattern)를 owner 스크립트 밖에서 건드리는 명령인가. 명령 단어와 쓰기 대상으로 본다 (judged_text).
+    리다이렉트 없는 읽기와, 글자뿐인 인자(커밋 메시지·검색어) 속의 경로는 통과."""
     for seg in segs:
-        text = seg.text()
-        if not DEPLOY_RECORDS.search(text) or "deploy_gate.py" in text:
+        text = judged_text(seg)
+        if not pattern.search(text) or owner in text:
             continue
         if is_text(seg) and not seg.redirect:
             continue  # 커밋 메시지·검색어 속의 경로
         words = command_words(seg.words)
         if not (words and words[0] in READ_ONLY and not seg.redirect):
-            return ["자동 배포 검증 기록(37writes-kit/deploy)은 deploy_gate.py로만 만든다"]
+            return [hinted(reason, seg)]
     return []
+
+
+def record_reasons(segs):
+    """자동 배포 검증 기록 폴더를 deploy_gate.py 밖에서 건드리는 명령 (위조 방지, best-effort). 리다이렉트 없는 읽기는 통과."""
+    return path_reasons(segs, DEPLOY_RECORDS, "deploy_gate.py", "자동 배포 검증 기록(37writes-kit/deploy)은 deploy_gate.py로만 만든다")
 
 
 AWAY_FILES = re.compile(r"37writes-kit[/\\]+away")
@@ -501,16 +541,7 @@ AWAY_FILES = re.compile(r"37writes-kit[/\\]+away")
 
 def away_reasons(segs):
     """자리 비움 상태·아침 목록 폴더를 away.py 밖에서 건드리는 명령 (best-effort). 리다이렉트 없는 읽기는 통과."""
-    for seg in segs:
-        text = seg.text()
-        if not AWAY_FILES.search(text) or "away.py" in text:
-            continue
-        if is_text(seg) and not seg.redirect:
-            continue  # 커밋 메시지·검색어 속의 경로
-        words = command_words(seg.words)
-        if not (words and words[0] in READ_ONLY and not seg.redirect):
-            return ["자리 비움 상태·아침 목록(37writes-kit/away)은 away.py로만 바꾼다"]
-    return []
+    return path_reasons(segs, AWAY_FILES, "away.py", "자리 비움 상태·아침 목록(37writes-kit/away)은 away.py로만 바꾼다")
 
 
 def ticket_reasons(segs):
@@ -518,9 +549,9 @@ def ticket_reasons(segs):
     for seg in segs:
         if is_text(seg):
             continue
-        text = seg.text()
+        text = judged_text(seg)
         if "away.py" in text and re.search(r"(?<![\w-])--ticket\b", text):
-            return ["자리 비움 배포 티켓은 사용자가 직접 만든다 (메뉴 막대 앱 또는 `! away.py on --ticket`)"]
+            return [hinted("자리 비움 배포 티켓은 사용자가 직접 만든다 (메뉴 막대 앱 또는 `! away.py on --ticket`)", seg)]
     return []
 
 
