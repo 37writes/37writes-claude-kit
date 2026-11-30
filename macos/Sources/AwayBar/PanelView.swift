@@ -30,6 +30,7 @@ struct PanelView: View {
         .focusEffectDisabled()
         .onAppear { model.panelOpen = true; model.refresh() }
         .onDisappear { model.panelOpen = false }
+        .onChange(of: model.panelOpen) { _, open in if !open { confirmClear = false } }
     }
 
     // MARK: 머리
@@ -259,11 +260,15 @@ struct PanelView: View {
                 HStack {
                     title("돌아와서 볼 것")
                     Spacer()
-                    if !empty {
+                    // 확인은 패널 안에서 한다: 대화 상자를 띄우면 패널이 포커스를 잃고 닫힌다 (windowDidResignKey → hide)
+                    if !empty && confirmClear {
+                        Text("기록을 지울까요?").font(.caption).foregroundStyle(.secondary)
+                        Button("지우기") { confirmClear = false; model.clearReport() }
+                            .buttonStyle(.link).font(.caption).foregroundStyle(.red)
+                        Text("·").font(.caption).foregroundStyle(.tertiary)
+                        Button("취소") { confirmClear = false }.buttonStyle(.link).font(.caption)
+                    } else if !empty {
                         Button("비우기") { confirmClear = true }.buttonStyle(.link).font(.caption)
-                            .confirmationDialog("실행된 배포·거절된 명령·보류된 질문 기록을 지울까요?", isPresented: $confirmClear) {
-                                Button("지우기", role: .destructive, action: model.clearReport)
-                            }
                     }
                 }
                 if let failed = model.reportError {
