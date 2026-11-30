@@ -76,7 +76,8 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
   - 결과: `test_away_deploy.sh` 232개(기존 102 + 프로필 경로), `test_away.sh` 245개 통과. 줄은 프로필 블록 안에 스택마다 한 줄, 실행 전용 assembly는 상태 폴더(`~/.config/37writes-kit/away/<스택>-*/cdk.out`)에 만들고 끝나면 지운다. 검사 중 자리 비움으로 바뀌면 3(`refused`) + 아침 목록. 기획과 다르게 한 것: 자리 비움 중 `--profile`은 2(티켓 경로 인자 고정), `away.py` 텍스트 보고와 앱은 새 `result` 이름을 원문 그대로 보인다 (`away.py`·`macos/`는 범위 밖)
 - [x] S2. guard 글자 오탐 — Coder — `sh scripts/test_guard.sh` 통과. 짝 케이스: 따옴표 heredoc으로 `note.md`에 쓰는 본문 속 `away.py`+티켓 인자·away 경로·deploy 기록 경로 → none / 같은 heredoc의 쓰기 대상이 보호 폴더 → ask / `sh <<EOF` 속 실제 실행 → ask / `python3 -c` 본문 속 경로 → ask + 안내 문구. 기존 케이스 결과 불변
   - 결과: `test_guard.sh` 201개(기존 175 불변 + 짝 케이스 26) 통과. 해석기가 heredoc 구분자의 따옴표 여부를 기록하고, 세 규칙은 실행기로 들어가지 않는 따옴표 heredoc의 본문을 뺀 글자(명령 단어 + 쓰기 대상)로 판정한다. 따옴표 없는 heredoc은 예전처럼 본문까지 본다(ask). 안내 문구는 실행되는 본문(중첩 실행, 셸·인터프리터 heredoc, `-c`·`-e`)에서 걸렸을 때만 붙고 쓰기 대상이 걸렸을 때는 붙지 않는다
-- [ ] S3. 문서·버전 (harness, init, release, README, CLAUDE.md, 0.25.0) — Coder — `claude plugin validate .` 통과, harness 170줄 이하, 줄 형식이 문서끼리 같음
+- [x] S3. 문서·버전 (harness, init, release, README, CLAUDE.md, 0.25.0) — Coder — `claude plugin validate .` 통과, harness 170줄 이하, 줄 형식이 문서끼리 같음
+  - 결과: `claude plugin validate .` 통과, harness 163줄("push와 배포"에 2줄), 프로필 줄 예시는 기획서·init·README가 같은 글자(실행기 테스트의 줄 형식과 같음). CLAUDE.md 남은 일의 "guard 완화"는 별도 기획 후보로 교체, 버전 0.25.0
 - [ ] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
 - [ ] S5. 실사용 확인 — 나 — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
 

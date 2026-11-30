@@ -81,6 +81,25 @@ push가 곧 배포인 레포에서 프로필에 정책 줄을 두면, 정책 안
 - **한계**: guard는 Claude의 Bash 명령을 보는 best-effort 확인이지 권한 경계가 아니다. 검증 기록 폴더를 건드리는 명령은 묻지만, 다른 경로로 기록 파일을 고치는 것까지 막지는 못한다. 확인 명령이 HTTP 200만 보면 완료 증거가 되지 않으므로 그 SHA의 배포 실행과 핵심 기능을 확인하게 쓴다.
 - 블로그(tech-blog)는 이 정책을 쓰지 않는다 (발행 절차는 blog 스킬).
 
+## 검사 통과 CDK 배포 (선택, 0.25.0)
+
+대화에서 이미 승인한 CDK 배포를 실행할 때마다 확인 창이 한 번 더 뜨는 중복을 없앤다. 프로필에 사용자가 스택마다 한 줄을 적고 커밋한다 (계정·리전까지):
+```
+- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 ShiP1Tools · 폴더 infra/p1 · 계정 123456789012 · 리전 ap-northeast-2
+```
+에이전트는 계획 승인 뒤 `cdk deploy` 대신 실행기를 스택마다 따로 부른다:
+```sh
+away_deploy.py run --stack ShiP1Tools --cwd infra/p1 --profile <AWS 프로필>
+```
+- 자리 비움이 **꺼져 있을 때**만 이 경로다 (만료·잠자기만 막기 포함). 자리 비움 중이면 배포 티켓 경로(아래), 상태 파일이 깨졌거나 읽지 못하면 배포하지 않는다.
+- 순서: 줄 확인(프로필 블록 안, HEAD의 줄 = 작업 폴더의 줄, 스택·폴더 일치) → 프로필 `테스트` 명령 → 실행 전용 폴더에 `cdk synth` → 그 assembly의 스택 계정·리전이 줄과 같은지(미확정이면 중단) → `cdk diff --app <assembly>` 검사 → 배포 직전에 모드·줄·assembly 해시 재확인 → `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never` 한 번.
+- 리소스 삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 있으면 배포하지 않는다 (끝 코드 4, `blocked_diff`). 요약을 보고 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다. 테스트·synth·diff 실패, 계정·리전 불일치, 모드 불명은 `check_failed`(끝 코드 4)로 멈춘다.
+- 줄이 없거나 스택이 줄에 없으면 끝 코드 3 → 예전처럼 `cdk deploy` + 확인 창. `-c`·`--context` 등 다른 인자는 받지 않는다 (그런 배포도 예전처럼).
+- 실행 기록은 아침 목록의 "실행된 배포"(앱·`away.py report`)에 남는다.
+- **한계**: 줄을 에이전트가 고쳐 커밋하면 통과한다 (HEAD 대조는 커밋 안 된 수정만 막는다. 사용자가 자리에 있는지·이 실행을 승인했는지는 증명하지 못하고 harness 규칙에 기댄다). Lambda 코드가 실행 때 데이터를 지우는 경우는 diff로 알 수 없다. 가짜 `npx`로만 시험했고 실제 CDK의 `--app` 재사용·diff 출력 형식은 첫 실사용에서 확인한다. Claude Code 자체의 권한 창은 따로 뜰 수 있다. terraform·amplify·deploy.sh는 그대로 묻는다.
+
+**글 속의 경로·명령** (0.25.0): `cat > 파일 <<'EOF'`처럼 따옴표 heredoc으로 일반 파일에 쓰는 본문은 글자로 본다 (본문에 `away.py`와 티켓 인자, `37writes-kit/away`·`37writes-kit/deploy` 경로가 있어도 묻지 않는다). 쓰기 대상이 보호 폴더이거나, 본문이 실행되거나(`sh <<EOF`, `python3 -c`, 따옴표 없는 heredoc), 출력이 셸로 가면 그대로 묻는다. 실행되는 본문에서 걸리면 이유에 "문서는 Write·Edit 도구로 쓴다" 안내가 붙는다.
+
 ## 자리 비움 모드
 
 회의나 잠으로 자리를 비운 동안 에이전트가 확인 창·질문에서 몇 시간씩 멈추지 않게 한다. 상단바 앱에서 끝 시각을 고르고 떠나면 그 시각까지:
@@ -113,7 +132,7 @@ away.py request --stack <스택> --note "<왜>"                  # 에이전트�
 away_deploy.py run --stack <스택> --cwd <cdk 앱 폴더>         # 에이전트가 부르는 실행기
 ```
 
-실행기는 ① 유효한 모드와 같은 레포·스택의 남은 티켓 ② 티켓을 만들 때 프로필 `테스트` 줄에서 고정한 명령 통과 ③ `cdk diff <스택> --exclusively`에 리소스 삭제·교체·IAM·보안 그룹 변경이나 해석하지 못한 줄이 없음을 확인한 뒤 `cdk deploy <스택> --exclusively --require-approval never`를 한 번 실행한다. 하나라도 어긋나면 배포하지 않고, 배포가 실패하면 티켓을 잠근다 (재시도·롤백 없음). 티켓은 끝 시각이 지나거나 끄면 사라진다. CDK가 아닌 배포(terraform, amplify, 배포가 되는 push)는 티켓이 없다.
+실행기는 ① 유효한 모드와 같은 레포·스택의 남은 티켓 ② 티켓을 만들 때 프로필 `테스트` 줄에서 고정한 명령 통과 ③ `cdk diff <스택> --exclusively`에 리소스 삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 없음을 확인한 뒤 `cdk deploy <스택> --exclusively --require-approval never`를 한 번 실행한다 (자리 비움 중에는 `--profile`을 받지 않는다). 하나라도 어긋나면 배포하지 않고, 배포가 실패하면 티켓을 잠근다 (재시도·롤백 없음). 티켓은 끝 시각이 지나거나 끄면 사라진다. CDK가 아닌 배포(terraform, amplify, 배포가 되는 push)는 티켓이 없다.
 
 **티켓 범위 안에서는 사람이 보지 않은 코드가 배포된다.** 테스트와 diff 검사를 통과한 런타임 버그는 막지 못한다. 새 IAM 역할이 생기는 변경(람다 추가 등)은 IAM 변경이라 배포되지 않는다.
 
@@ -139,7 +158,7 @@ away_deploy.py run --stack <스택> --cwd <cdk 앱 폴더>         # 에이전�
 | `status` | 0 | `{ok, active(어느 모드든 켜짐), mode(away\|awake\|null), stale_sessions:[{session, repo, cwd, seen_at, basis(pid\|time)}], expired, until, until_epoch, remaining_seconds, started, caffeinate:{pid, alive}, power:{source, lid}, queue_count, checks, holds_count, tickets:[{id, repo, stack, limit, used, locked, note, tests}], ticket_candidates:[{repo, stack, source, note}], sessions:[{session, repo, cwd, last_event, last_event_at, last_activity_at}]}`. 꺼져 있으면 시각은 `null`, 만료면 `expired:true` |
 | `report [--clear]` | 0 | `{ok, count, items:[{key, first, last, count, repo, reasons, command}], holds:[{ts, kind, repo, session, text}], runs:[{ts, repo, stack, result, code, steps, diff, log}]}` |
 | `request --stack <스택>` | 0 · 2 인자 오류 | `{ok, repo, stack}` |
-| `away_deploy.py run --stack <스택>` | 0 배포됨·변경 없음 · 2 인자 오류 · 3 티켓 없음·소진·잠김 · 4 검사에서 막힘 · 5 배포 실패 · 1 그 밖 | `{ok, result(deployed\|no_changes\|blocked\|failed\|refused), stack, message, steps, diff, log}` |
+| `away_deploy.py run --stack <스택> [--cwd <폴더>] [--profile <이름>]` | 0 배포됨·변경 없음 · 2 인자 오류(자리 비움 중의 `--profile` 포함) · 3 티켓 없음·소진·잠김, 프로필 줄·스택 없음, 검사 중 자리 비움으로 바뀜 · 4 검사에서 막힘 · 5 배포 실패 · 1 그 밖 | `{ok, result(deployed\|no_changes\|blocked\|blocked_diff\|check_failed\|failed\|refused), stack, message, steps, diff, log}`. 4의 `result`: 티켓 경로는 `blocked`, 프로필 경로는 `blocked_diff`(위험·모르는 변경)·`check_failed`(테스트·synth·diff 실패, 대상 불일치, 모드 불명) |
 
 `--json`이면 오류까지 stdout에 JSON 하나만 나온다 (메뉴 막대 앱이 부르는 계약, `scripts/test_away.sh`·`test_away_deploy.sh`가 고정).
 
@@ -168,7 +187,7 @@ away_deploy.py run --stack <스택> --cwd <cdk 앱 폴더>         # 에이전�
 |---|---|---|
 | 이어하기 | 세션 시작 (kit 프로젝트만) | "작업 요청은 kit:harness를 먼저 읽는다" 한 줄과 모든 worktree의 진행 중 기획서 목록을 Claude에게 전달, commit-msg 훅이 없으면 설치. 프로필 테스트 줄이 `미정`·맨 "없음"인데 레포에 테스트 설정(package.json scripts의 test, pyproject 등)이 있으면 재확인 알림 한 줄. kit 레포에서는 열린 feedback 이슈 표시 |
 | Orca 작업 절차 | 세션 시작 (Orca IDE 안에서만, 모든 레포) | 워커/지휘 세션 판정, 지휘 세션은 첫 요청 전에 kit:harness를 읽고, 다른 모델 의견은 Orca 워커 탭으로 |
-| 위험 명령 확인 | 명령 실행 직전 (모든 레포) | git push(프로필이 `push: 배포 아님`이면 강제·삭제 push만, 자동 배포 정책 안의 SHA push는 통과), reset --hard, rm -rf ~, DROP TABLE, AWS 삭제, cdk deploy, terraform apply, IAM 권한 변경 등은 사용자 확인 |
+| 위험 명령 확인 | 명령 실행 직전 (모든 레포) | git push(프로필이 `push: 배포 아님`이면 강제·삭제 push만, 자동 배포 정책 안의 SHA push는 통과), reset --hard, rm -rf ~, DROP TABLE, AWS 삭제, cdk deploy(프로필 `cdk 배포` 줄의 스택은 실행기로 검사 뒤 창 없이), terraform apply, IAM 권한 변경 등은 사용자 확인. 따옴표 heredoc으로 일반 파일에 쓰는 글 속의 단어·경로는 묻지 않는다 |
 | 자리 비움 질문 보류 | 질문 창 직전·턴 종료 (모든 레포, 모드가 켜져 있을 때) | 질문 창은 거절하고 보류 목록에, 글로 묻고 끝낸 턴은 최대 2번 이어 가게 한다 (Orca 워커·서브에이전트 제외). 꺼져 있으면 아무것도 하지 않는다 |
 | 자리 비움 알림 | 세션 시작·요청마다 (모든 레포, 모드가 켜져 있을 때) | "HH:MM까지 자리 비움 모드" 한 줄: 확인이 필요한 일은 아침 목록으로, 되돌릴 수 있는 결정은 기본값으로, 다른 일을 계속. 꺼져 있고 아침 목록이 남았으면 세션 시작 때 건수만. 잠자기만 막기(`--mode awake`)는 꺼져 있을 때와 같다 (모드 알림·거절·보류 없음). kit 업데이트 전에 시작한 탭은 위험 명령 확인 훅이 Bash 호출 때 같은 알림 + 재시작 안내를 넣는다 (켠 회차마다 1번, 30분이 지나면 다시) |
 | commit-msg (git 훅) | 모든 커밋 | 커밋 메시지 형식 검사. VS Code에서 직접 커밋해도 적용 |
@@ -216,3 +235,4 @@ type: feat, fix, docs, refactor, perf, test, style, build, ci, chore, revert
 - [x] 0.22.0: 자리 비움 모드 1단계. `away.py on --until HH:MM`으로 켜면 확인 창 대신 거절 + 아침 목록(권한은 그대로), macOS는 전원·뚜껑 점검 뒤 `caffeinate`, 세션 시작·요청마다 모드 알림, 메뉴 막대 앱이 부를 끝 코드·JSON 계약
 - [x] 0.23.0: 자리 비움 2단계. macOS 상단바 앱 AwayBar(`macos/install.sh`), guard가 글 속의 단어(커밋 메시지·heredoc·grep 인자)를 명령으로 오인하지 않게 셸 구문 해석 + `cdk --profile x deploy` 같은 미탐 보강, 질문 창 보류와 글 질문 뒤 조건부 재개(Stop 훅), CDK 배포 티켓과 실행기 `away_deploy.py`(테스트·`cdk diff` 검사 뒤 1회), 탭별 마지막 활동
 - [x] 0.24.0: 잠자기만 막기 모드(`--mode awake`, 앱의 모드 선택: 확인 창·질문은 평소대로, 배터리 허용), kit 업데이트 전에 시작한 Claude 탭을 기록해 "재시작 권장"으로 보이고 그 탭에 안내, 질문 창 거절 안내에 추천 선택지, 다른 에이전트 워커의 권한 창에서 기다리지 않는 규칙
+- [x] 0.25.0: guard 완화. 프로필 `cdk 배포` 줄(스택·폴더·계정·리전)의 스택은 실행기 `away_deploy.py`가 테스트·synth·계정·리전 대조·`cdk diff` 검사 뒤 확인 창 없이 1회 배포(자리 비움이 꺼져 있을 때, 막힌 결과는 `blocked_diff`·`check_failed`로 구분, Custom Resource 변경 차단), 따옴표 heredoc으로 문서를 쓸 때 글 속의 보호 경로·티켓 인자로 거절되지 않음
