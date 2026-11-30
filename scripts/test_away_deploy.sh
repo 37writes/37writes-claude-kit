@@ -391,6 +391,48 @@ GOT=$(verdict "$T/d")
 [ "$GOT" = "ok|0|1|추가 0, 수정 1" ] && ok "상세 줄의 한글·임의 글자는 모르는 줄이 아님 (--strict 출력)" || no "한글 상세 줄 판정: $GOT"
 sed 's/재시도 추가/requires replacement/' "$T/d" > "$T/d2"; GOT=$(verdict "$T/d2")
 case "$GOT" in "danger|"*"리소스 교체"*) ok "상세 줄의 위험 단어는 계속 danger" ;; *) no "상세 줄 위험 단어: $GOT" ;; esac
+# Template 절의 설명 변경 (S5 3차 관측, --strict에서 보인다. 가짜 이름)
+cat > "$T/tdiff" <<'EOF'
+Stack DemoTools (aws://123456789012/ap-northeast-2)
+Template
+[~] Description Description: Demo Lambda·?? 30? to Demo Lambda·로그 그룹 30일
+
+Resources
+[~] AWS::Lambda::Function DemoFnA DemoFnA1B2C3D4E
+ └─ [~] Description
+     ├─ [-] Demo DemoFnA (S1 ??)
+     └─ [+] Demo DemoFnA (S1 도구)
+[~] AWS::Lambda::Function DemoFnB DemoFnB5F6A7B8C
+ ├─ [~] Code
+ │   └─ [~] .S3Key:
+ │       ├─ [-] 1111111111111111111111111111111111111111111111111111111111111111.zip
+ │       └─ [+] 2222222222222222222222222222222222222222222222222222222222222222.zip
+ └─ [~] Description
+     ├─ [-] Demo DemoFnB (S2 ???)
+     └─ [+] Demo DemoFnB (S2 적재기)
+
+
+
+✨  Number of stacks with differences: 1
+EOF
+GOT=$(verdict "$T/tdiff")
+[ "$GOT" = "ok|0|2|추가 0, 수정 2" ] && ok "Template 절의 설명 변경 줄: ok, 수정 2 (개수에 세지 않음)" || no "Template 설명 줄 판정: $GOT"
+pfresh; cp "$T/tdiff" "$FAKE/diff"
+code "프로필: Template 설명 변경이 든 diff로 배포" 0 pdp
+[ "$(deploys)" = 1 ] && j "$OUT" 'd["diff"] == {"added": 0, "changed": 2}' && ok "프로필: Template 설명 변경: 배포 1회, 수정 2" || no "프로필: Template 설명 변경인데 막힘" "$OUT"
+sed 's/^\[~\] Description Description: .*/&\
+[~] Transform Transform: A to B/' "$T/tdiff" > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "Template 절의 다른 항목(Transform)은 unknown" ;; *) no "Template 절의 다른 항목: $GOT" ;; esac
+sed 's/^\[~\] Description Description: .*/[+] Description Description: new/' "$T/tdiff" > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "Template 절의 [+] Description은 unknown" ;; *) no "Template 절의 [+] Description: $GOT" ;; esac
+{ sed '/^✨/,$d' "$T/tdiff"; echo '[~] Description Description: a to b'; } > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "Template 절 밖(Resources)의 같은 줄은 unknown" ;; *) no "절 밖의 설명 줄: $GOT" ;; esac
+sed '/^Template$/d' "$T/tdiff" > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "절 제목 없이 나온 설명 줄은 unknown" ;; *) no "절 제목 없는 설명 줄: $GOT" ;; esac
+sed 's/^\[~\] Description Description: .*/[~] Description Description: old stack to replace and destroy the old one (requires replacement)/' "$T/tdiff" > "$T/d"; GOT=$(verdict "$T/d")
+[ "$GOT" = "ok|0|2|추가 0, 수정 2" ] && ok "설명 글자의 replace·destroy는 위험 단어가 아님" || no "설명 글자의 위험 단어: $GOT"
+{ sed '/^✨/,$d' "$T/tdiff"; echo '[-] AWS::SQS::Queue DemoQ DemoQ1A2B3C4D'; } > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "danger|"*"리소스 삭제"*) ok "설명 줄 + 실제 리소스 삭제: danger" ;; *) no "설명 줄 + 삭제: $GOT" ;; esac
 
 # ── 검사 자체가 실패 → 4 check_failed (직접 배포를 다시 제시하지 않는다), 배포 0회 ──
 pfailed() {  # pfailed <설명> [기대 글자]: 준비는 부르기 전에

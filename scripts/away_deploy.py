@@ -174,9 +174,30 @@ def without_names(out):
     return "\n".join(lines)
 
 
+TEMPLATE_DESC = re.compile(r"\[~\] Description Description: .*")
+
+
+def without_template_desc(out):
+    """`Template` 절 안의 `[~] Description Description: <글자> to <글자>` 줄을 뺀 글자. 스택 템플릿의 설명 글자가 바뀐 것이고
+    리소스 변경이 아니다 → 추가·수정 개수에 세지 않고, 사람이 쓴 글자라 위험 단어 검사도 하지 않는다 (replace 같은 단어가
+    들어갈 수 있고 동작 표시가 아니다). 줄 전체가 그 모양이고 Template 절 안일 때만 뺀다: 다른 절의 같은 줄, Template 절의
+    다른 항목(Transform 등)은 그대로 남아 모르는 줄이 된다. 절은 맨 앞에서 시작하는 절 제목·`Stack` 줄로 바뀐다."""
+    lines, section = [], None
+    for line in out.splitlines():
+        if line.strip() in SECTIONS and not line[0].isspace():
+            section = line.strip()
+        elif STACK_HEAD.fullmatch(line.strip()) and not line[0].isspace():
+            section = None
+        elif section == "Template" and TEMPLATE_DESC.fullmatch(line):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def inspect_diff(out):
     """(판정, 설명, {added, changed}). 판정: ok | none(변경 없음) | danger | unknown(형식을 모름).
     위험 패턴이 없어도 해석하지 못한 변경 줄·섹션이 하나라도 있으면 unknown이다 (아는 줄이 섞여 있어도)."""
+    out = without_template_desc(out)
     counts = {"added": len(re.findall(r"^\s*\[\+\]", out, re.M)), "changed": len(re.findall(r"^\s*\[~\]", out, re.M))}
     found, unnamed = [], without_names(out)
     for pattern, name in DANGER:
