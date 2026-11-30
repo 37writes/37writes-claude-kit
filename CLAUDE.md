@@ -116,4 +116,3 @@ types/index.d.ts                 패널의 $.state 계약 (plugin.json "types")
 - 윈도우 실기 테스트: 훅(py.sh, 인코딩), commit-msg 훅, Git Bash 경로
 - guard 완화 (별도 기획서, 계획 승인 필요): 삭제·민감 정보만 사전에 막고 나머지 확인을 줄이는 재설계. Codex·Kimi 의견은 본체의 `.hooks-review-*.md`(커밋 안 됨), 글자 오탐(heredoc·`python3 -c` 글 속의 `away.py` + 티켓 인자) 포함
 - 워커 완료 보고: Kimi(opencode) 워커의 `orca orchestration send` 권한 창, 보고 본문 백틱의 명령 치환 → 작업 지시 문구·opencode 권한 설정·보고 명령 `approve` 범위 중 무엇으로 풀지
-- harness·`orca_context.py`의 다른 모델 예시 "Codex·agy" → 이 환경은 Codex·Kimi (사용자 확인 뒤)
