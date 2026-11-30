@@ -1,23 +1,37 @@
-"""자리 비움 배포 티켓 실행기: 사용자가 떠나기 전에 준 티켓(레포 + 스택 + 횟수) 안에서만 CDK 스택 하나를 배포한다.
+"""CDK 배포 실행기: 검사(테스트 → `cdk diff`)를 통과한 스택 하나만 배포한다. 허용 근거는 둘 중 하나다.
 
-    away_deploy.py run --stack <스택> [--cwd <cdk 앱 폴더>] [--json]
+    away_deploy.py run --stack <스택> [--cwd <cdk 앱 폴더>] [--profile <AWS 프로필>] [--json]
 
-순서: 유효한 모드·티켓 확인 → 티켓을 만들 때 고정한 테스트 명령 → `cdk diff` 검사(삭제·교체·IAM·보안 그룹 변경이면 중단)
-→ 횟수를 먼저 소비하고 `cdk deploy <스택> --exclusively --require-approval never` 한 번. 실패하면 티켓을 잠근다. 재시도·롤백 없음.
-끝 코드: 0 배포됨(또는 변경 없음), 1 예상 밖 오류, 2 인자 오류, 3 티켓 없음·소진·잠김, 4 검사에서 막힘(배포 안 함), 5 배포 실패.
-guard에 allow를 두지 않고 이 실행기가 `npx cdk`를 직접 띄운다. destroy·다른 스택·추가 인자는 받지 않는다.
+먼저 자리 비움 모드를 셋으로 읽는다 (away.mode_now).
+- 자리 비움 유효 → **티켓 경로**: 사용자가 떠나기 전에 준 티켓(레포 + 스택 + 횟수) 안에서만. 티켓을 만들 때 고정한 테스트 →
+  `cdk diff` 검사 → 횟수를 먼저 소비하고 `cdk deploy <스택> --exclusively --require-approval never` 한 번. 실패하면 티켓을 잠근다.
+- 꺼짐(상태 파일 없음·만료·잠자기만 막기) → **프로필 경로**: 프로필의 `- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 … · 폴더 … ·
+  계정 … · 리전 …` 줄(HEAD와 작업 폴더가 같아야 한다)에 적힌 스택만. 프로필의 테스트 → 실행 전용 폴더에 `cdk synth` →
+  manifest의 계정·리전 대조 → `cdk diff --app <assembly>` 검사 → 배포 직전에 모드·줄·assembly 해시 재확인 →
+  `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never` 한 번.
+- 판정 불가(깨진 상태·읽기 오류) → 배포하지 않는다.
+삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 있으면 배포하지 않는다. 재시도·롤백 없음.
+끝 코드: 0 배포됨(또는 변경 없음), 1 예상 밖 오류, 2 인자 오류, 3 허용 근거 없음(티켓 없음·소진·잠김, 프로필 줄 없음),
+4 검사에서 막힘(배포 안 함), 5 배포 실패. 프로필 경로의 4는 `result`로 나눈다: `blocked_diff`(정상적으로 얻은 diff에 위험·모르는 줄.
+사용자가 보고 원하면 직접 `cdk deploy` + 확인 창) / `check_failed`(테스트·synth·diff 실패, 대상 불일치, 모드 불명. 중단).
+guard에 allow를 두지 않고 이 실행기가 `npx cdk`를 직접 띄운다. destroy·다른 스택·`-c` 등 추가 인자는 받지 않는다.
 """
 import argparse
+import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import away
 import kitlib
 
 TEST_TIMEOUT = 20 * 60
+SYNTH_TIMEOUT = 10 * 60
 DIFF_TIMEOUT = 10 * 60
 DEPLOY_TIMEOUT = 60 * 60
 CDK = ["npx", "cdk"]
@@ -30,7 +44,18 @@ DANGER = [
     (re.compile(r"requires replacement|may be replaced|will be replaced|\(replace\)|\breplace\b", re.I), "리소스 교체"),
     (re.compile(r"IAM Statement Changes|IAM Policy Changes|AWS::IAM::", re.I), "IAM 변경"),
     (re.compile(r"Security Group Changes|AWS::EC2::SecurityGroup", re.I), "보안 그룹 변경"),
+    # 배포 때 임의 코드를 실행한다 (Lambda가 데이터를 지워도 diff에는 보이지 않는다)
+    (re.compile(r"\bCustom::|AWS::CloudFormation::CustomResource"), "Custom Resource 변경"),
 ]
+
+# 프로필 경로: 프로필 블록 안의 줄 (스택마다 한 줄)
+CDK_LINE = re.compile(r"^- \*\*cdk 배포\*\*:[ \t]*(.*)$", re.M)
+CDK_ALLOW = "검사 통과 시 확인 없음"
+CDK_KEYS = {"스택": away.STACK_NAME, "폴더": re.compile(r"[\w.@+-]+(/[\w.@+-]+)*"), "계정": re.compile(r"\d{12}"),
+            "리전": re.compile(r"[a-z]{2}(-[a-z]+)+-\d")}
+AWS_PROFILE = re.compile(r"[A-Za-z0-9_][\w.@+-]{0,63}")
+STACK_ENV = re.compile(r"aws://(\d{12})/([a-z0-9-]+)")
+LOCK_FILE = re.compile(r"(read\.\d+\.\d+|synth)\.lock")   # CDK가 실행 중에만 두는 잠금 파일 (내용이 아니다)
 
 
 def find_ticket(st, key, stack, issued=None):
@@ -116,6 +141,192 @@ def inspect_diff(out):
     return "unknown", "cdk diff 출력에서 변경 목록을 읽지 못했습니다" if not KNOWN_DIFF.search(out) else "추가·수정이 없는데 변경 없음 표시도 없습니다", counts
 
 
+STOP = "중단합니다. `cdk deploy`를 직접 다시 시도하지 말고 원인을 사용자에게 보고하세요"
+
+
+def queue_refused(root, args):
+    try:
+        away.queue_add(root, ["배포 티켓 밖의 배포 요청"], f"away_deploy.py run --stack {args.stack}")
+    except Exception:
+        pass
+
+
+def cdk_lines(text):
+    """CLAUDE.md 내용 → 프로필 블록 안의 `- **cdk 배포**:` 줄 값들 (원문)."""
+    return [line.strip() for line in CDK_LINE.findall(kitlib.profile_block(text or "") or "")]
+
+
+def parse_cdk_line(value):
+    """`검사 통과 시 확인 없음 · 스택 A · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2` → dict, 형식이 틀리면 None."""
+    parts = [part.strip() for part in value.split("·")]
+    if parts[0] != CDK_ALLOW:
+        return None
+    entry = {}
+    for part in parts[1:]:
+        m = re.fullmatch(r"(\S+)\s+`?([^`\s]+)`?", part)
+        if not m or m.group(1) not in CDK_KEYS or m.group(1) in entry or not CDK_KEYS[m.group(1)].fullmatch(m.group(2)):
+            return None
+        entry[m.group(1)] = m.group(2)
+    if set(entry) != set(CDK_KEYS) or ".." in entry["폴더"].split("/"):
+        return None
+    return entry
+
+
+def policy_of(root, stack, cwd):
+    """이 스택·폴더를 허용하는 프로필 줄 → (항목, None) 또는 (None, 이유).
+    작업 폴더의 CLAUDE.md와 HEAD의 CLAUDE.md에서 `cdk 배포` 줄들이 같아야 한다 (커밋 안 된 수정으로 허용을 넓히지 못하게)."""
+    try:
+        work = cdk_lines(kitlib.read(os.path.join(root, "CLAUDE.md")))
+    except OSError:
+        work = []
+    if not work:
+        return None, "프로필에 `cdk 배포` 줄이 없습니다"
+    if work != cdk_lines(kitlib.git(root, "show", "HEAD:CLAUDE.md", timeout=5)):
+        return None, "프로필의 `cdk 배포` 줄이 커밋된 내용(HEAD)과 다릅니다"
+    found = [entry for entry in map(parse_cdk_line, work) if entry and entry["스택"] == stack]
+    if len(found) != 1:
+        return None, f"프로필의 `cdk 배포` 줄에 스택 {stack}이 없습니다 (스택마다 한 줄, 형식이 틀린 줄은 읽지 않습니다)"
+    if kitlib.canonical(os.path.join(root, found[0]["폴더"])) != kitlib.canonical(cwd):
+        return None, f"프로필 줄의 폴더({found[0]['폴더']})와 --cwd가 다릅니다"
+    return found[0], None
+
+
+def assembly_hash(path):
+    """assembly 폴더 내용(manifest·템플릿·자산)의 해시: 상대 경로 + 파일 내용. 심볼릭 링크는 따라가지 않고 대상 글자만."""
+    h = hashlib.sha256()
+    for base, dirs, files in os.walk(path):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            full = os.path.join(base, name)
+            rel = os.path.relpath(full, path).replace(os.sep, "/")
+            if os.path.islink(full):
+                h.update(f"L\0{rel}\0{os.readlink(full)}\0".encode("utf-8", "surrogateescape"))
+            elif os.path.isfile(full):
+                if base == path and LOCK_FILE.fullmatch(name):
+                    continue
+                h.update(f"F\0{rel}\0".encode("utf-8", "surrogateescape"))
+                with open(full, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                h.update(b"\0")
+    return h.hexdigest()
+
+
+def stack_env(assembly, stack):
+    """manifest.json에서 이 스택의 (계정, 리전) → ((계정, 리전), None) 또는 (None, 이유).
+    미확정(`unknown-account`·`unknown-region`, 환경 무관 스택)이면 실제 대상은 자격 증명이 정하므로 중단한다."""
+    try:
+        with open(os.path.join(assembly, "manifest.json"), encoding="utf-8") as f:
+            artifact = json.load(f)["artifacts"][stack]
+        if artifact.get("type") != "aws:cloudformation:stack":
+            raise KeyError(stack)
+        env = artifact.get("environment")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, f"합성 결과(manifest)에서 스택 {stack}을 찾지 못했습니다"
+    m = STACK_ENV.fullmatch(env) if isinstance(env, str) else None
+    if not m or "unknown" in m.group(2):
+        return None, "스택의 계정·리전이 확정되지 않았습니다 (환경 무관 스택. 스택에 env를 지정해야 합니다)"
+    return (m.group(1), m.group(2)), None
+
+
+def run_profile(args, cwd, root):
+    """자리 비움이 꺼져 있을 때: 프로필 줄이 허용한 스택을 검사 뒤 배포한다."""
+    entry, why = policy_of(root, args.stack, cwd)
+    if not entry:
+        why += ". 자리 비움도 꺼져 있어 티켓도 없습니다. 평소처럼 사용자 확인을 받아 배포하세요 (`cdk deploy` + 확인 창)"
+        return finish("refused", 3, why, args, None, [{"name": "프로필", "ok": False, "detail": why}])
+    steps = [{"name": "프로필", "ok": True, "detail": f"{entry['스택']} · {entry['폴더']} · {entry['계정']} · {entry['리전']}"}]
+    profile = ["--profile", args.profile] if args.profile else []
+
+    def failed(name, detail, counts=None):
+        steps.append({"name": name, "ok": False, "detail": detail})
+        return finish("check_failed", 4, f"배포하지 않았습니다: {detail}. {STOP}", args, root, steps, counts, log)
+
+    os.makedirs(away.LOGS, mode=0o700, exist_ok=True)
+    log = os.path.join(away.LOGS, f"{time.strftime('%Y%m%d-%H%M%S')}-{args.stack}.log")
+    os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+
+    # 1. 테스트: 프로필의 테스트 줄
+    tests, note = away.profile_tests(root)
+    if tests is None:
+        return failed("테스트", note)
+    if not tests:
+        steps.append({"name": "테스트", "ok": True, "detail": note})
+    for test in tests:
+        code, _ = run_logged(test["cmd"], os.path.join(root, test.get("dir") or "."), log, TEST_TIMEOUT, shell=True)
+        shown = away.mask_text(test["cmd"], 200)
+        detail = f"{shown} → {'시간 초과·실행 실패' if code is None else code}"
+        if code != 0:
+            return failed("테스트", f"테스트 실패 ({detail})")
+        steps.append({"name": "테스트", "ok": True, "detail": detail})
+
+    # 2. 이 실행만 쓰는 폴더에 합성한다. diff와 deploy가 같은 결과물을 읽는다 (검사한 것과 배포하는 것이 같게)
+    work = tempfile.mkdtemp(prefix=f"{args.stack}-", dir=away.DIR)
+    assembly = os.path.join(work, "cdk.out")
+    try:
+        code, _ = run_logged(CDK + ["synth", "--quiet", "--output", assembly] + profile, cwd, log, SYNTH_TIMEOUT)
+        if code != 0:
+            return failed("cdk synth", "cdk synth 실패 (%s)" % ("시간 초과·실행 실패" if code is None else f"끝 코드 {code}"))
+        try:
+            digest = assembly_hash(assembly)
+        except OSError as e:
+            return failed("cdk synth", f"합성 결과를 읽지 못했습니다 ({type(e).__name__})")
+        steps.append({"name": "cdk synth", "ok": True, "detail": "끝 코드 0"})
+
+        # 3. 대상: 합성된 스택의 계정·리전이 프로필 줄과 같은가
+        env, why = stack_env(assembly, args.stack)
+        if env and env != (entry["계정"], entry["리전"]):
+            why = f"합성된 스택의 계정·리전({env[0]} · {env[1]})이 프로필 줄({entry['계정']} · {entry['리전']})과 다릅니다"
+        if why:
+            return failed("대상", why)
+        steps.append({"name": "대상", "ok": True, "detail": f"{env[0]} · {env[1]}"})
+
+        # 4. 변경 검사
+        target = [args.stack, "--app", assembly, "--exclusively"]
+        code, out = run_logged(CDK + ["diff"] + target + profile, cwd, log, DIFF_TIMEOUT)
+        if code != 0:
+            return failed("cdk diff", "cdk diff 실패 (%s)" % ("시간 초과·실행 실패" if code is None else f"끝 코드 {code}"))
+        verdict, detail, counts = inspect_diff(out)
+        steps.append({"name": "cdk diff", "ok": verdict in ("ok", "none"), "detail": detail})
+        if verdict == "none":
+            return finish("no_changes", 0, "배포할 변경이 없습니다", args, root, steps, counts, log)
+        if verdict != "ok":
+            return finish("blocked_diff", 4, f"배포하지 않았습니다: {detail}. 이 요약을 사용자에게 보이세요. "
+                          "사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 진행합니다", args, root, steps, counts, log)
+
+        # 5. 배포 직전 재확인: 검사하는 동안 자리 비움이 켜졌거나, 프로필 줄·합성 결과가 바뀌었으면 배포하지 않는다
+        with away.state_lock():
+            mode, _ = away.mode_now()
+        if mode == "away":
+            why = "검사하는 동안 자리 비움 모드가 켜졌습니다. 자리 비움 중의 배포는 티켓이 있어야 합니다. 배포하지 않았습니다. 다시 시도하지 말고 보류하세요"
+            steps.append({"name": "재확인", "ok": False, "detail": why})
+            queue_refused(root, args)
+            return finish("refused", 3, why, args, root, steps, counts, log)
+        if mode != "off":
+            return failed("재확인", "검사하는 동안 자리 비움 상태 파일을 읽을 수 없게 됐습니다", counts)
+        if policy_of(root, args.stack, cwd)[0] != entry:
+            return failed("재확인", "검사하는 동안 프로필의 `cdk 배포` 줄이 바뀌었습니다", counts)
+        try:
+            same = assembly_hash(assembly) == digest
+        except OSError:
+            same = False
+        if not same:
+            return failed("재확인", "검사한 뒤 합성 결과(assembly)가 바뀌었습니다", counts)
+        steps.append({"name": "재확인", "ok": True, "detail": "모드 꺼짐, 프로필 줄·합성 결과 그대로"})
+
+        # 6. 배포 1회: 검사한 그 결과물로
+        code, _ = run_logged(CDK + ["deploy"] + target + ["--require-approval", "never"] + profile, cwd, log, DEPLOY_TIMEOUT)
+        if code != 0:
+            steps.append({"name": "cdk deploy", "ok": False, "detail": "시간 초과·실행 실패" if code is None else f"끝 코드 {code}"})
+            return finish("failed", 5, "배포가 실패했습니다. 다시 시도하거나 되돌리지 말고, 로그를 읽어 실패 내용을 사용자에게 보고하세요",
+                          args, root, steps, counts, log)
+        steps.append({"name": "cdk deploy", "ok": True, "detail": "끝 코드 0"})
+        return finish("deployed", 0, f"{args.stack} 배포 완료 ({detail}, {env[0]} · {env[1]}). 배포 뒤 확인(핵심 기능)을 이어서 하세요",
+                      args, root, steps, counts, log)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def finish(result, code, message, args, record, steps, diff=None, log=None):
     if record:
         try:
@@ -138,29 +349,37 @@ def finish(result, code, message, args, record, steps, diff=None, log=None):
 def cmd_run(args):
     if not away.STACK_NAME.fullmatch(args.stack or ""):
         raise away.Fail(2, "usage", "--stack <스택 이름>이 필요합니다 (하나만, 영문·숫자·-)")
+    if args.profile is not None and not AWS_PROFILE.fullmatch(args.profile):
+        raise away.Fail(2, "usage", "--profile <AWS 프로필 이름>이 올바르지 않습니다 (영문·숫자·_.@+-)")
     cwd = os.path.realpath(args.cwd or os.getcwd())
     if not os.path.isdir(cwd):
         raise away.Fail(2, "usage", f"폴더가 없습니다: {cwd}")
     root = kitlib.git(cwd, "rev-parse", "--show-toplevel", timeout=3) or cwd
+    mode, st = away.mode_now()
+    if mode == "away":
+        if args.profile is not None:
+            raise away.Fail(2, "usage", "자리 비움 중의 티켓 배포는 --profile을 받지 않습니다 (티켓 경로는 인자를 고정한다)")
+        return run_ticket(args, cwd, root, st)
+    if mode == "off":
+        return run_profile(args, cwd, root)
+    why = "자리 비움 상태 파일을 읽지 못해 모드를 판정할 수 없습니다 (away.py status로 확인)"
+    return finish("check_failed", 4, f"배포하지 않았습니다: {why}. {STOP}", args, root, [{"name": "모드", "ok": False, "detail": why}])
+
+
+def run_ticket(args, cwd, root, st):
+    """자리 비움 중: 티켓 안에서만 (0.23부터 그대로)."""
     key, steps = away.repo_key(cwd), []
-    st = away.active()
     ticket = find_ticket(st, key, args.stack)
     why = None
-    if not st:
-        why = "자리 비움 모드가 꺼져 있습니다. 티켓은 모드가 켜져 있는 동안만 유효합니다 (평소처럼 사용자 확인을 받아 배포하세요)"
-    elif not ticket:
+    if not ticket:
         why = f"이 레포·스택({args.stack})의 배포 티켓이 없습니다. 배포하지 않았습니다. 이 배포는 보류하고 다른 일을 계속하세요"
     elif ticket.get("locked"):
         why = "이 티켓은 앞선 배포 실패로 잠겼습니다. 다시 시도하지 말고 실패 내용을 최종 보고에 적으세요"
     elif ticket.get("used", 0) >= ticket.get("limit", 0):
         why = f"이 티켓의 횟수({ticket.get('limit')}회)를 다 썼습니다. 배포하지 않았습니다"
     if why:
-        if st:
-            try:
-                away.queue_add(root, ["배포 티켓 밖의 배포 요청"], f"away_deploy.py run --stack {args.stack}")
-            except Exception:
-                pass
-        return finish("refused", 3, why, args, root if st else None, [{"name": "티켓", "ok": False, "detail": why}])
+        queue_refused(root, args)
+        return finish("refused", 3, why, args, root, [{"name": "티켓", "ok": False, "detail": why}])
     issued = (st.get("id"), ticket.get("id"))
     steps.append({"name": "티켓", "ok": True, "detail": f"{ticket['used'] + 1}/{ticket['limit']}회째"})
 
@@ -226,10 +445,11 @@ def main(argv):
         p = sub.add_parser("run")
         p.add_argument("--stack")
         p.add_argument("--cwd")
+        p.add_argument("--profile")
         p.add_argument("--json", action="store_true")
         args = parser.parse_args(argv)
         if args.cmd != "run":
-            raise away.Fail(2, "usage", "명령이 필요합니다: run --stack <스택>")
+            raise away.Fail(2, "usage", "명령이 필요합니다: run --stack <스택> [--cwd <폴더>] [--profile <이름>]")
         return cmd_run(args)
     except away.Fail as e:
         code, error, message = e.code, e.error, e.message

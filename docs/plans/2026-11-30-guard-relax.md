@@ -1,7 +1,7 @@
 ---
 title: guard 완화 (승인한 CDK 배포의 중복 확인 창과 글자 오탐 줄이기)
 date: 2026-11-30
-status: approved
+status: in-progress
 tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확인 범위를 바꾼다 (배포 확인 창 일부 제거)
 ---
 
@@ -72,7 +72,8 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - 그 밖: `rm -r` 확장·AWS 삭제 동사·기밀 전송을 이번에 빼자 → **수용** (남은 일). 끝 코드 4의 원인 구분 → **수용** (`result`로, 끝 코드는 앱 계약이라 유지).
 
 ## 작업 단계
-- [ ] S1. 실행기 프로필 경로 — Coder — `sh scripts/test_away_deploy.sh`·`sh scripts/test_away.sh` 통과. 케이스: 줄 없음·스택 없음·커밋 안 된 줄 → 3 / 삭제·교체·IAM·SG·Custom·모르는 줄 → 4 `blocked_diff`, 가짜 deploy 0회 / 테스트 실패·diff 실패·계정·리전 불일치·미확정 → 4 `check_failed`, deploy 0회 / diff 대기 중 자리 비움으로 전환 → deploy 0회 / 깨진 상태 파일로 시작 → deploy 0회 / 검사 뒤 assembly 변경 → deploy 0회 / 통과 → synth·diff·deploy가 같은 `--app`·`--profile`을 받음 / `-c` 인자 → 2 / 자리 비움 중 티켓 경로는 기존 케이스 불변
+- [x] S1. 실행기 프로필 경로 — Coder — `sh scripts/test_away_deploy.sh`·`sh scripts/test_away.sh` 통과. 케이스: 줄 없음·스택 없음·커밋 안 된 줄 → 3 / 삭제·교체·IAM·SG·Custom·모르는 줄 → 4 `blocked_diff`, 가짜 deploy 0회 / 테스트 실패·diff 실패·계정·리전 불일치·미확정 → 4 `check_failed`, deploy 0회 / diff 대기 중 자리 비움으로 전환 → deploy 0회 / 깨진 상태 파일로 시작 → deploy 0회 / 검사 뒤 assembly 변경 → deploy 0회 / 통과 → synth·diff·deploy가 같은 `--app`·`--profile`을 받음 / `-c` 인자 → 2 / 자리 비움 중 티켓 경로는 기존 케이스 불변
+  - 결과: `test_away_deploy.sh` 232개(기존 102 + 프로필 경로), `test_away.sh` 245개 통과. 줄은 프로필 블록 안에 스택마다 한 줄, 실행 전용 assembly는 상태 폴더(`~/.config/37writes-kit/away/<스택>-*/cdk.out`)에 만들고 끝나면 지운다. 검사 중 자리 비움으로 바뀌면 3(`refused`) + 아침 목록. 기획과 다르게 한 것: 자리 비움 중 `--profile`은 2(티켓 경로 인자 고정), `away.py` 텍스트 보고와 앱은 새 `result` 이름을 원문 그대로 보인다 (`away.py`·`macos/`는 범위 밖)
 - [ ] S2. guard 글자 오탐 — Coder — `sh scripts/test_guard.sh` 통과. 짝 케이스: 따옴표 heredoc으로 `note.md`에 쓰는 본문 속 `away.py`+티켓 인자·away 경로·deploy 기록 경로 → none / 같은 heredoc의 쓰기 대상이 보호 폴더 → ask / `sh <<EOF` 속 실제 실행 → ask / `python3 -c` 본문 속 경로 → ask + 안내 문구. 기존 케이스 결과 불변
 - [ ] S3. 문서·버전 (harness, init, release, README, CLAUDE.md, 0.25.0) — Coder — `claude plugin validate .` 통과, harness 170줄 이하, 줄 형식이 문서끼리 같음
 - [ ] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개

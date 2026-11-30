@@ -20,13 +20,28 @@ trap 'kill $c 2>/dev/null; exit 0' TERM
 sleep 600 & c=$!
 wait
 FAKE_EOF
-# 가짜 npx: `npx cdk diff|deploy <스택> …`만 안다. 부른 인자를 calls에 남긴다.
+# 가짜 npx: `npx cdk synth|diff|deploy …`만 안다. 부른 인자를 calls에 남긴다.
+# synth는 --output 폴더에 manifest(스택 Demo, 환경은 $FAKE/env)와 템플릿을 쓴다. diff는 diff_wait가 있으면 diff_go를 기다리고,
+# diff_tamper가 있으면 --app 폴더의 템플릿을 바꾼다 (검사 뒤 합성 결과가 달라진 경우).
 cat > "$T/bin/npx" <<'FAKE_EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE/calls"
 [ "$1" = cdk ] || exit 9
+out=; app=; prev=
+for a in "$@"; do
+  [ "$prev" = --output ] && out=$a
+  [ "$prev" = --app ] && app=$a
+  prev=$a
+done
 case "$2" in
-  diff) cat "$FAKE/diff" >&2; exit "$(cat "$FAKE/diff_code" 2>/dev/null || echo 0)" ;;
+  synth) [ -f "$FAKE/synth_code" ] && exit "$(cat "$FAKE/synth_code")"
+    mkdir -p "$out"
+    printf '{"version":"36.0.0","artifacts":{"Tree":{"type":"cdk:tree"},"Demo":{"type":"aws:cloudformation:stack","environment":"%s","properties":{"templateFile":"Demo.template.json"}}}}\n' \
+      "$(cat "$FAKE/env" 2>/dev/null || echo aws://123456789012/ap-northeast-2)" > "$out/manifest.json"
+    echo '{"Resources":{}}' > "$out/Demo.template.json"; exit 0 ;;
+  diff) if [ -f "$FAKE/diff_wait" ]; then touch "$FAKE/diff_started"; while [ ! -f "$FAKE/diff_go" ]; do sleep 0.1; done; fi
+    [ -f "$FAKE/diff_tamper" ] && [ -n "$app" ] && echo '{"Resources":{"Extra":{}}}' > "$app/Demo.template.json"
+    cat "$FAKE/diff" >&2; exit "$(cat "$FAKE/diff_code" 2>/dev/null || echo 0)" ;;
   deploy) [ -f "$FAKE/deploy_sleep" ] && sleep 1
     echo "deploying $3"; exit "$(cat "$FAKE/deploy_code" 2>/dev/null || echo 0)" ;;
 esac
@@ -47,7 +62,7 @@ code() { d=$1; want=$2; shift 2; OUT=$("$@" 2>"$T/err"); got=$?
 deploys() { n=$(grep -c '^cdk deploy' "$FAKE/calls" 2>/dev/null); echo "${n:-0}"; }
 safe_diff() { printf 'Stack Demo\nResources\n[~] AWS::Lambda::Function Fn FnABC\n └─ [~] Code\n[+] AWS::SQS::Queue Q Q123\n\n✨  Number of stacks with differences: 1\n' > "$FAKE/diff"; }
 fresh() {  # fresh [on 인자...]: 상태·기록 초기화 뒤 켠다
-  aw off >/dev/null 2>&1; rm -rf "$A"; rm -f "$FAKE/calls" "$FAKE/diff_code" "$FAKE/deploy_code" "$FAKE/deploy_sleep" "$R/ran"; safe_diff
+  aw off >/dev/null 2>&1; rm -rf "$A"; rm -f "$FAKE/calls" "$FAKE/diff_code" "$FAKE/deploy_code" "$FAKE/deploy_sleep" "$FAKE/synth_code" "$FAKE/env" "$FAKE/diff_wait" "$FAKE/diff_go" "$FAKE/diff_started" "$FAKE/diff_tamper" "$R/ran"; safe_diff
   [ $# -gt 0 ] && aw on --for 1h "$@" >/dev/null
 }
 
@@ -102,7 +117,8 @@ code "스택 없음" 2 dp run --json
 [ "$(deploys)" = 0 ] && [ ! -e "$R/ran" ] && ok "티켓 밖 요청은 테스트·배포 0회" || no "티켓 밖인데 실행"
 code "다른 worktree의 같은 레포는 같은 티켓" 0 dp run --stack Demo --cwd "$T/wt/infra" --json
 fresh
-code "모드가 꺼져 있으면" 3 dp run --stack Demo --cwd "$R/infra" --json
+code "모드가 꺼져 있으면 (프로필에 cdk 배포 줄 없음)" 3 dp run --stack Demo --cwd "$R/infra" --json
+expect "꺼짐 + 줄 없음: refused, 평소처럼 확인 창으로" "$OUT" 'd["result"] == "refused" and "cdk 배포" in d["message"] and "확인 창" in d["message"]'
 [ ! -e "$A/runs.jsonl" ] && [ ! -e "$A/queue.jsonl" ] && ok "꺼져 있으면 기록도 남기지 않음" || no "꺼진 상태에서 기록"
 mkdir -p "$A"; python3 -c 'import json,sys,time
 t = time.time(); json.dump({"version": 1, "id": "x", "started": t - 7200, "until": t - 60, "tickets": [{"id": "t1", "repo": sys.argv[2], "repo_key": sys.argv[3], "stack": "Demo", "limit": 1, "used": 0, "locked": False, "tests": []}]}, open(sys.argv[1], "w"))' "$A/state.json" "$R" "$(git -C "$R" rev-parse --path-format=absolute --git-common-dir)"
@@ -124,6 +140,7 @@ blocked "IAM 리소스 추가" 'Stack Demo\nResources\n[+] AWS::IAM::Role Role R
 blocked "보안 그룹" 'Stack Demo\nSecurity Group Changes\nResources\n[~] AWS::EC2::SecurityGroup SG\n' "보안 그룹 변경"
 blocked "모르는 출력 형식" 'something unexpected\n' ""
 blocked "빈 출력" '' ""
+blocked "Custom Resource (티켓 경로에서도 막음)" 'Stack Demo\nResources\n[+] Custom::S3AutoDeleteObjects Auto AutoABC\n' "Custom Resource 변경"
 fresh --ticket "$R::Demo"; echo 1 > "$FAKE/diff_code"
 code "cdk diff 실패" 4 dp run --stack Demo --cwd "$R/infra" --json
 [ "$(deploys)" = 0 ] && ok "diff 실패: 배포 0회" || no "diff 실패인데 배포"
@@ -205,4 +222,172 @@ code "report --clear" 0 aw report --clear --json
 expect "clear 뒤 runs·후보·로그 없음" "$(aw report --json)" 'd["runs"] == [] and d["count"] == 0'
 expect "clear 뒤 후보 없음" "$(aw status --json)" 'd["ticket_candidates"] == []'
 [ ! -e "$A/logs" ] && ok "clear가 로그 폴더도 지움" || no "로그가 남음"
+# ══ 프로필 경로 (0.25.0): 자리 비움이 꺼져 있을 때, 프로필의 `cdk 배포` 줄이 허용한 스택만 ══
+P="$T/prof"; git init -q "$P"; mkdir -p "$P/infra" "$P/other"
+LINE='- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2'
+profile_md() {  # profile_md [블록 안에 넣을 줄...]: 프로필 블록이 있는 CLAUDE.md를 쓴다 (커밋은 따로)
+  { echo '# app'; echo '<!-- 37writes-kit:profile:start -->'; echo '- **테스트**: `sh t.sh`'
+    for l in "$@"; do printf '%s\n' "$l"; done; echo '<!-- 37writes-kit:profile:end -->'; } > "$P/CLAUDE.md"
+}
+commit_p() { git -C "$P" add -A; git -C "$P" -c user.name=t -c user.email=t@t commit -qm "$1"; }
+printf 'touch ran; exit "$(cat code 2>/dev/null || echo 0)"\n' > "$P/t.sh"
+profile_md "$LINE"; commit_p init
+calls() { n=$(grep -c "^cdk $1" "$FAKE/calls" 2>/dev/null); echo "${n:-0}"; }
+pfresh() {  # 꺼진 상태 + 커밋된 프로필 줄로 되돌린다
+  fresh; rm -f "$P/ran" "$P/code"; profile_md "$LINE"
+  git -C "$P" diff --quiet || commit_p restore
+  [ $# -gt 0 ] && aw on --for 1h "$@" >/dev/null
+}
+pdp() { dp run --stack Demo --cwd "$P/infra" --profile dev --json; }
+arg_after() { sed -n "s/^cdk $1 .*$2 \\([^ ]*\\).*/\\1/p" "$FAKE/calls"; }  # arg_after <명령> <옵션> → 그 옵션의 값
+none_run() {  # none_run <설명>: 검사·배포를 하나도 부르지 않았고 기록도 없다
+  [ ! -e "$FAKE/calls" ] && [ ! -e "$P/ran" ] && [ ! -e "$A/runs.jsonl" ] && ok "$1: 테스트·synth·diff·deploy 0회, 기록 없음" || no "$1: 실행 또는 기록이 생김" "$(cat "$FAKE/calls" 2>/dev/null)"
+}
+
+# ── 통과: 테스트 → synth → 대상 → diff → 재확인 → deploy 1회 ──
+pfresh
+code "프로필 경로 배포" 0 pdp
+expect "deployed + 단계" "$OUT" 'd["ok"] and d["result"] == "deployed" and [s["name"] for s in d["steps"]] == ["프로필","테스트","cdk synth","대상","cdk diff","재확인","cdk deploy"] and all(s["ok"] for s in d["steps"]) and d["diff"] == {"added": 1, "changed": 1} and set(d) == {"ok","result","stack","message","steps","diff","log"}'
+APP=$(arg_after synth --output)
+[ -n "$APP" ] && [ "$(arg_after diff --app)" = "$APP" ] && [ "$(arg_after deploy --app)" = "$APP" ] && ok "synth·diff·deploy가 같은 assembly 경로" || no "assembly 경로가 다름" "$(cat "$FAKE/calls")"
+[ "$(calls synth)" = 1 ] && [ "$(calls diff)" = 1 ] && [ "$(deploys)" = 1 ] && [ "$(grep -c -- '--profile dev$' "$FAKE/calls")" = 3 ] && ok "synth·diff·deploy 각 1회, 모두 --profile dev" || no "호출 수·--profile" "$(cat "$FAKE/calls")"
+grep -q "^cdk synth --quiet --output $APP --profile dev\$" "$FAKE/calls" && grep -q "^cdk diff Demo --app $APP --exclusively --profile dev\$" "$FAKE/calls" \
+  && grep -q "^cdk deploy Demo --app $APP --exclusively --require-approval never --profile dev\$" "$FAKE/calls" && ok "cdk 인자 고정" || no "cdk 인자" "$(cat "$FAKE/calls")"
+case "$APP" in "$A"/*) ok "assembly는 실행 전용 폴더(상태 폴더 안)";; *) no "assembly 위치: $APP";; esac
+[ ! -e "$APP" ] && [ -z "$(ls "$A" | grep '^Demo-')" ] && ok "끝나면 실행 전용 폴더 삭제" || no "assembly 폴더가 남음" "$(ls "$A")"
+[ -e "$P/ran" ] && ok "배포 전에 프로필 테스트 실행" || no "테스트를 실행하지 않음"
+expect "실행 기록에 남음 (앱 '실행된 배포')" "$(aw report --json)" '[(r["result"], r["stack"], r["code"]) for r in d["runs"]] == [("deployed", "Demo", 0)] and d["runs"][0]["repo"].endswith("/prof") and set(d["runs"][0]) == {"ts","repo","stack","result","code","steps","diff","log"} and d["count"] == 0'
+[ ! -e "$A/state.json" ] && ok "프로필 경로는 자리 비움 상태를 만들지 않음" || no "상태 파일이 생김"
+pfresh
+code "--profile 없이" 0 dp run --stack Demo --cwd "$P/infra" --json
+[ "$(deploys)" = 1 ] && ! grep -q -- '--profile' "$FAKE/calls" && ok "--profile을 안 주면 붙이지 않음" || no "--profile 없는 호출" "$(cat "$FAKE/calls")"
+pfresh; aw on --for 1h --mode awake >/dev/null
+code "잠자기만 막기(awake)는 꺼짐과 같다" 0 pdp
+[ "$(deploys)" = 1 ] && ok "awake: 프로필 경로로 배포 1회" || no "awake 배포 수: $(deploys)"
+pfresh; mkdir -p "$A"; python3 -c 'import json,sys,time
+t = time.time(); json.dump({"version": 1, "id": "x", "started": t - 7200, "until": t - 60}, open(sys.argv[1], "w"))' "$A/state.json"
+code "만료된 자리 비움은 꺼짐" 0 pdp
+pfresh; printf 'Stack Demo\nThere were no differences\n\n✨  Number of stacks with differences: 0\n' > "$FAKE/diff"
+code "변경 없음" 0 pdp
+[ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "no_changes"' && ok "no_changes: 배포 0회" || no "변경 없음인데 배포" "$OUT"
+
+# ── 허용 근거 없음 → 3 (지금과 같다: 검사·기록 없음) ──
+pfresh; profile_md; commit_p "줄 없음"
+code "프로필에 줄 없음" 3 pdp; none_run "줄 없음"
+pfresh
+code "줄에 없는 스택" 3 dp run --stack Other --cwd "$P/infra" --profile dev --json; none_run "스택 없음"
+code "줄과 다른 폴더" 3 dp run --stack Demo --cwd "$P/other" --profile dev --json; none_run "폴더 다름"
+pfresh; profile_md "$LINE" '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Other · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2'
+code "커밋 안 된 줄 (작업 폴더에서 스택 추가)" 3 dp run --stack Other --cwd "$P/infra" --profile dev --json; none_run "커밋 안 된 줄"
+code "커밋 안 된 줄이 있으면 커밋된 스택도" 3 pdp; none_run "줄이 HEAD와 다름"
+expect "이유에 HEAD" "$OUT" '"HEAD" in d["message"] and d["result"] == "refused"'
+pfresh; profile_md; commit_p "줄 삭제"; profile_md "$LINE"
+code "커밋 안 된 줄 (HEAD에는 없음)" 3 pdp; none_run "HEAD에 없는 줄"
+for bad in '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 계정 12345678901 · 리전 ap-northeast-2' \
+  '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 리전 ap-northeast-2' \
+  '- **cdk 배포**: 허용 · 스택 Demo · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2' \
+  '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 ../infra · 계정 123456789012 · 리전 ap-northeast-2' \
+  '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2 · 인자 -c'; do
+  pfresh; profile_md "$bad"; commit_p "틀린 줄"
+  code "형식이 틀린 줄: ${bad#*확인 없음}" 3 pdp; none_run "틀린 줄"
+done
+pfresh; { echo "$LINE"; cat "$P/CLAUDE.md" | grep -v 'cdk 배포'; } > "$P/x"; mv "$P/x" "$P/CLAUDE.md"; commit_p "블록 밖"
+code "프로필 블록 밖의 줄" 3 pdp; none_run "블록 밖"
+
+# ── 인자 ──
+pfresh
+code "-c 인자는 받지 않음" 2 dp run --stack Demo --cwd "$P/infra" --profile dev -c env=prod --json
+code "--context 인자는 받지 않음" 2 dp run --stack Demo --cwd "$P/infra" --context env=prod --json
+code "--profile 값이 옵션 모양" 2 dp run --stack Demo --cwd "$P/infra" --profile=--force --json
+[ ! -e "$FAKE/calls" ] && ok "인자 오류: cdk 0회" || no "인자 오류인데 cdk 호출"
+
+# ── diff에 위험·모르는 줄 → 4 blocked_diff, 배포 0회 ──
+pblocked() {  # pblocked <설명> <diff 내용> [기대 글자]
+  pfresh; printf '%b' "$2" > "$FAKE/diff"
+  code "프로필: $1" 4 pdp
+  [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "blocked_diff" and not d["ok"] and "사용자에게 보이" in d["message"]' && ok "프로필: $1: blocked_diff, 배포 0회" || no "프로필: $1: 배포됨 또는 result" "$OUT"
+  [ -z "$3" ] || { j "$OUT" "'$3' in d['message']" && ok "프로필: $1: 이유 '$3'" || no "프로필: $1: 이유" "$OUT"; }
+}
+pblocked "삭제 diff" 'Stack Demo\nResources\n[-] AWS::DynamoDB::Table Users UsersABC destroy\n' "리소스 삭제"
+pblocked "교체 diff" 'Stack Demo\nResources\n[~] AWS::RDS::DBInstance Db DbABC replace\n └─ [~] Engine (requires replacement)\n' "리소스 교체"
+pblocked "IAM 리소스 추가" 'Stack Demo\nResources\n[+] AWS::IAM::Role Role RoleABC\n' "IAM 변경"
+pblocked "IAM 표" 'Stack Demo\nIAM Statement Changes\n┌───┬──────┐\nResources\n[+] AWS::Lambda::Function Fn\n' "IAM 변경"
+pblocked "보안 그룹" 'Stack Demo\nResources\n[~] AWS::EC2::SecurityGroup SG\n' "보안 그룹 변경"
+pblocked "Custom Resource (Custom::)" 'Stack Demo\nResources\n[+] Custom::Migrate Run RunABC\n' "Custom Resource 변경"
+pblocked "Custom Resource (AWS::CloudFormation::CustomResource)" 'Stack Demo\nResources\n[~] AWS::CloudFormation::CustomResource Run RunABC\n' "Custom Resource 변경"
+pblocked "모르는 줄이 섞임" 'Stack Demo\nResources\n[+] AWS::SQS::Queue Q Q123\nremoving table Users\n' ""
+pblocked "모르는 출력 형식" 'something unexpected\n' ""
+expect "blocked_diff도 실행 기록에" "$(aw report --json)" '[r["result"] for r in d["runs"]] == ["blocked_diff"] and d["runs"][0]["code"] == 4'
+
+# ── 검사 자체가 실패 → 4 check_failed (직접 배포를 다시 제시하지 않는다), 배포 0회 ──
+pfailed() {  # pfailed <설명> [기대 글자]: 준비는 부르기 전에
+  code "프로필: $1" 4 pdp
+  [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "check_failed" and not d["ok"] and "직접 다시 시도하지 말고" in d["message"] and "확인 창" not in d["message"]' && ok "프로필: $1: check_failed, 배포 0회" || no "프로필: $1: 배포됨 또는 result" "$OUT"
+  [ -z "$2" ] || { j "$OUT" "'$2' in d['message']" && ok "프로필: $1: 이유 '$2'" || no "프로필: $1: 이유" "$OUT"; }
+}
+pfresh; echo 1 > "$P/code"; pfailed "테스트 실패" "테스트 실패"
+[ "$(calls synth)" = 0 ] && [ "$(calls diff)" = 0 ] && ok "테스트 실패: synth·diff 0회" || no "테스트 실패인데 진행"
+pfresh; echo 1 > "$FAKE/synth_code"; pfailed "synth 실패" "cdk synth 실패"
+[ "$(calls diff)" = 0 ] && ok "synth 실패: diff 0회" || no "synth 실패인데 diff"
+pfresh; echo 1 > "$FAKE/diff_code"; pfailed "diff 실패" "cdk diff 실패"
+pfresh; echo 'aws://999999999999/ap-northeast-2' > "$FAKE/env"; pfailed "계정 불일치" "999999999999"
+[ "$(calls diff)" = 0 ] && ok "계정 불일치: diff 0회" || no "계정 불일치인데 diff"
+pfresh; echo 'aws://123456789012/us-east-1' > "$FAKE/env"; pfailed "리전 불일치" "us-east-1"
+pfresh; echo 'aws://unknown-account/unknown-region' > "$FAKE/env"; pfailed "미확정 계정·리전 (환경 무관 스택)" "확정되지 않았습니다"
+pfresh; echo 'aws://123456789012/unknown-region' > "$FAKE/env"; pfailed "미확정 리전" "확정되지 않았습니다"
+pfresh; touch "$FAKE/diff_tamper"; pfailed "검사 뒤 assembly 변경" "합성 결과(assembly)가 바뀌었습니다"
+[ "$(calls diff)" = 1 ] && ok "assembly 변경: diff까지는 실행, 배포 0회" || no "assembly 변경 케이스의 diff 수"
+expect "check_failed도 실행 기록에" "$(aw report --json)" '[r["result"] for r in d["runs"]] == ["check_failed"]'
+pfresh; printf -- '<!-- 37writes-kit:profile:start -->\n- **테스트**: 손으로 눌러 본다\n%s\n<!-- 37writes-kit:profile:end -->\n' "$LINE" > "$P/CLAUDE.md"; commit_p "읽지 못하는 테스트 줄"
+pfailed "테스트 줄을 읽지 못함" "백틱"
+pfresh; echo 1 > "$FAKE/deploy_code"
+code "프로필: 배포 실패" 5 pdp
+expect "failed: 재시도·롤백 안내" "$OUT" 'd["result"] == "failed" and "다시 시도" in d["message"]'
+
+# ── 모드: 깨진 상태로 시작 → 배포하지 않음 ──
+for broken in '{"until": ' '[]' '{"until": "x", "started": 1}'; do
+  pfresh; mkdir -p "$A"; printf '%s' "$broken" > "$A/state.json"
+  code "깨진 상태 파일로 시작: $broken" 4 pdp
+  [ ! -e "$FAKE/calls" ] && [ ! -e "$P/ran" ] && j "$OUT" 'd["result"] == "check_failed" and "직접 다시 시도하지 말고" in d["message"]' && ok "깨진 상태: check_failed, 테스트·cdk 0회" || no "깨진 상태인데 진행" "$OUT $(cat "$FAKE/calls" 2>/dev/null)"
+done
+pfresh; mkdir -p "$A/state.json"
+code "상태 파일을 읽을 수 없음 (폴더)" 4 pdp
+[ ! -e "$FAKE/calls" ] && ok "읽기 오류: cdk 0회" || no "읽기 오류인데 진행"
+rmdir "$A/state.json"
+
+# ── 검사하는 동안 바뀜 (diff를 신호 파일에서 기다리게 한다) ──
+held() {  # held <설명> <기다리는 동안 할 일(함수)> → GOT, OUT
+  pfresh; touch "$FAKE/diff_wait"
+  pdp > "$T/held.out" 2>/dev/null & H=$!
+  n=0; while [ ! -f "$FAKE/diff_started" ] && [ $n -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -f "$FAKE/diff_started" ] || no "$1: diff가 시작되지 않음"
+  "$2"; touch "$FAKE/diff_go"; wait $H; GOT=$?; OUT=$(cat "$T/held.out")
+}
+to_away() { aw on --for 1h >/dev/null; }
+held "diff 대기 중 자리 비움으로 전환" to_away
+[ "$GOT" = 3 ] && ok "검사 중 자리 비움으로 전환: 끝 코드 3" || no "전환 뒤 끝 코드 $GOT" "$OUT"
+[ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "refused" and "티켓" in d["message"] and "확인 창" not in d["message"]' && ok "전환: 배포 0회, 직접 배포 안내 없음" || no "전환 뒤 배포됨" "$OUT"
+expect "전환: 아침 목록 1건 + 실행 기록" "$(aw report --json)" 'd["count"] == 1 and [r["result"] for r in d["runs"]] == ["refused"]'
+to_ticket() { aw on --for 1h --ticket "$P::Demo" >/dev/null; }
+held "diff 대기 중 티켓 있는 자리 비움으로 전환" to_ticket
+[ "$GOT" = 3 ] && [ "$(deploys)" = 0 ] && j "$(aw status --json)" 'd["tickets"][0]["used"] == 0' && ok "평시 검사는 새 티켓을 쓰지 않음 (배포 0회, 횟수 그대로)" || no "평시 검사가 티켓으로 배포" "$OUT"
+to_broken() { mkdir -p "$A"; echo '{"until": ' > "$A/state.json"; }
+held "diff 대기 중 상태 파일이 깨짐" to_broken
+[ "$GOT" = 4 ] && [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "check_failed"' && ok "검사 중 상태가 깨짐: check_failed, 배포 0회" || no "깨진 상태에서 배포 (끝 코드 $GOT)" "$OUT"
+to_edit() { profile_md "$LINE" '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Other · 폴더 infra · 계정 123456789012 · 리전 ap-northeast-2'; }
+held "diff 대기 중 프로필 줄 수정 (커밋 안 함)" to_edit
+[ "$GOT" = 4 ] && [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "check_failed" and "줄이 바뀌었습니다" in d["message"]' && ok "검사 중 줄 수정: check_failed, 배포 0회" || no "줄이 바뀌었는데 배포 (끝 코드 $GOT)" "$OUT"
+to_account() { profile_md '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 계정 999999999999 · 리전 ap-northeast-2'; commit_p "계정 변경"; }
+held "diff 대기 중 줄의 계정을 바꿔 커밋" to_account
+[ "$GOT" = 4 ] && [ "$(deploys)" = 0 ] && ok "검사 중 계정을 바꿔 커밋: 배포 0회" || no "계정이 바뀌었는데 배포 (끝 코드 $GOT)" "$OUT"
+
+# ── 자리 비움 중: 프로필 줄이 있어도 티켓이 있어야 한다 ──
+pfresh; aw on --for 1h >/dev/null
+code "자리 비움 + 프로필 줄 + 티켓 없음" 3 dp run --stack Demo --cwd "$P/infra" --json
+[ "$(deploys)" = 0 ] && [ "$(calls synth)" = 0 ] && ok "자리 비움 중에는 프로필 경로로 가지 않음" || no "자리 비움인데 프로필 경로"
+code "자리 비움 중 --profile" 2 pdp
+pfresh --ticket "$P::Demo"
+code "자리 비움 + 티켓: 티켓 경로 그대로" 0 dp run --stack Demo --cwd "$P/infra" --json
+grep -q '^cdk deploy Demo --exclusively --require-approval never$' "$FAKE/calls" && [ "$(calls synth)" = 0 ] && ok "티켓 경로는 synth·--app 없이 기존 인자" || no "티켓 경로 인자" "$(cat "$FAKE/calls")"
+aw off >/dev/null
 exit $fail

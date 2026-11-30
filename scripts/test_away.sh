@@ -211,6 +211,41 @@ echo '{"started": true, "until": "내일"}' > "$A/state.json"
 expect "형식이 다른 상태 파일은 무효" "$(aw status --json)" 'd["active"] is False'
 reset
 
+# ── 모드 3분류 (0.25.0, away.mode_now): 꺼짐과 판정 불가를 가른다. active()는 예전 그대로 둘 다 None ──
+mode() {  # mode <설명> <기대: away|off|unknown> : mode_now()의 판정과 active()가 예전 뜻(유효할 때만 상태)인지
+  got=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away
+m, st = away.mode_now()
+a = away.active()
+print(m, "state" if st else "none", "active" if a else "inactive")' "$S" 2>&1)
+  want="$2 $([ "$2" = away ] && echo "state active" || echo "none inactive")"
+  [ "$got" = "$want" ] && ok "mode_now: $1 → $2" || no "mode_now: $1: want='$want' got='$got'"
+}
+state_json() { mkdir -p "$A"; python3 -c 'import json,sys,time
+t = time.time(); json.dump({"version": 1, "started": t + float(sys.argv[2]), "until": t + float(sys.argv[3])}, open(sys.argv[1], "w"))' "$1" "$2" "$3"; }
+rm -rf "$A";                                       mode "상태 폴더 없음" off
+mkdir -p "$A";                                     mode "상태 파일 없음" off
+state_json "$A/state.json" -60 3600;               mode "유효한 자리 비움" away
+state_json "$A/state.json" -7200 -60;              mode "만료" off
+rm -f "$A/state.json"; state_json "$A/awake.json" -60 3600; mode "잠자기만 막기(awake.json)" off
+echo '{"until": ' > "$A/awake.json";               mode "깨진 awake.json은 보지 않음" off
+rm -f "$A/awake.json"
+echo '{"until": ' > "$A/state.json";               mode "깨진 JSON" unknown
+: > "$A/state.json";                               mode "빈 파일" unknown
+echo '[]' > "$A/state.json";                       mode "dict가 아님" unknown
+echo '{"started": true, "until": "내일"}' > "$A/state.json"; mode "형식이 다름" unknown
+state_json "$A/state.json" 0 2592000;              mode "12시간을 넘는 상태" unknown
+printf '\377\376' > "$A/state.json";              mode "글자로 읽을 수 없음" unknown
+rm -f "$A/state.json"; mkdir "$A/state.json";      mode "읽기 오류 (파일 자리에 폴더)" unknown
+rmdir "$A/state.json"
+if [ "$(id -u)" != 0 ]; then
+  state_json "$A/state.json" -60 3600; chmod 000 "$A/state.json"; mode "읽기 오류 (권한 없음)" unknown
+  chmod 600 "$A/state.json"
+fi
+expect "status --json 키는 그대로 (모드 3분류는 --json 모양을 바꾸지 않음)" "$(aw status --json)" 'set(d) == {"ok","active","mode","expired","until","until_epoch","remaining_seconds","started","caffeinate","power","queue_count","checks","holds_count","tickets","ticket_candidates","sessions","stale_sessions"}'
+reset
+
 # ── 아침 목록 ──
 LONG="npx cdk deploy $(python3 -c 'print("Stack" * 60)')"
 python3 - "$S" "$LONG" <<'EOF'
