@@ -211,7 +211,8 @@ echo '{"started": true, "until": "내일"}' > "$A/state.json"
 expect "형식이 다른 상태 파일은 무효" "$(aw status --json)" 'd["active"] is False'
 reset
 
-# ── 모드 3분류 (0.25.0, away.mode_now): 꺼짐과 판정 불가를 가른다. active()는 예전 그대로 둘 다 None ──
+# ── 모드 3분류 (0.25.0, away.mode_now): 꺼짐과 판정 불가를 가른다. active()는 둘 다 None.
+#    0.24까지와 다른 점 하나: 비정상 숫자(무한대)는 판정 불가로 읽는다 (예전에는 유효한 자리 비움이었다) ──
 mode() {  # mode <설명> <기대: away|off|unknown> : mode_now()의 판정과 active()가 예전 뜻(유효할 때만 상태)인지
   got=$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
@@ -239,6 +240,8 @@ state_json "$A/state.json" 0 2592000;              mode "12시간을 넘는 상�
 printf '\377\376' > "$A/state.json";              mode "글자로 읽을 수 없음" unknown
 rm -f "$A/state.json"; mkdir "$A/state.json";      mode "읽기 오류 (파일 자리에 폴더)" unknown
 rmdir "$A/state.json"
+echo '{"started": 1e309, "until": 1e309}' > "$A/state.json"; mode "비정상 숫자 (무한대)" unknown
+echo '{"started": 0, "until": NaN}' > "$A/state.json";       mode "비정상 숫자 (NaN)" unknown
 if [ "$(id -u)" != 0 ]; then
   state_json "$A/state.json" -60 3600; chmod 000 "$A/state.json"; mode "읽기 오류 (권한 없음)" unknown
   chmod 600 "$A/state.json"

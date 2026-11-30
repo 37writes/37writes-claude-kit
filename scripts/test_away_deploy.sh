@@ -22,7 +22,7 @@ wait
 FAKE_EOF
 # 가짜 npx: `npx cdk synth|diff|deploy …`만 안다. 부른 인자를 calls에 남긴다.
 # synth는 --output 폴더에 manifest(스택 Demo, 환경은 $FAKE/env)와 템플릿을 쓴다. diff는 diff_wait가 있으면 diff_go를 기다리고,
-# diff_tamper가 있으면 --app 폴더의 템플릿을 바꾼다 (검사 뒤 합성 결과가 달라진 경우).
+# synth_extra가 있으면 그 셸 조각을 합성 뒤에 읽는다 ($out = assembly 폴더). diff_tamper가 있으면 --app 폴더의 템플릿을 바꾼다 (검사 뒤 합성 결과가 달라진 경우).
 cat > "$T/bin/npx" <<'FAKE_EOF'
 #!/bin/sh
 echo "$*" >> "$FAKE/calls"
@@ -38,8 +38,10 @@ case "$2" in
     mkdir -p "$out"
     printf '{"version":"36.0.0","artifacts":{"Tree":{"type":"cdk:tree"},"Demo":{"type":"aws:cloudformation:stack","environment":"%s","properties":{"templateFile":"Demo.template.json"}}}}\n' \
       "$(cat "$FAKE/env" 2>/dev/null || echo aws://123456789012/ap-northeast-2)" > "$out/manifest.json"
-    echo '{"Resources":{}}' > "$out/Demo.template.json"; exit 0 ;;
+    echo '{"Resources":{}}' > "$out/Demo.template.json"
+    [ -f "$FAKE/synth_extra" ] && . "$FAKE/synth_extra"; exit 0 ;;
   diff) if [ -f "$FAKE/diff_wait" ]; then touch "$FAKE/diff_started"; while [ ! -f "$FAKE/diff_go" ]; do sleep 0.1; done; fi
+    [ -f "$FAKE/diff_link" ] && [ -n "$app" ] && ln -s /etc/hosts "$app/late"
     [ -f "$FAKE/diff_tamper" ] && [ -n "$app" ] && echo '{"Resources":{"Extra":{}}}' > "$app/Demo.template.json"
     cat "$FAKE/diff" >&2; exit "$(cat "$FAKE/diff_code" 2>/dev/null || echo 0)" ;;
   deploy) [ -f "$FAKE/deploy_sleep" ] && sleep 1
@@ -62,7 +64,7 @@ code() { d=$1; want=$2; shift 2; OUT=$("$@" 2>"$T/err"); got=$?
 deploys() { n=$(grep -c '^cdk deploy' "$FAKE/calls" 2>/dev/null); echo "${n:-0}"; }
 safe_diff() { printf 'Stack Demo\nResources\n[~] AWS::Lambda::Function Fn FnABC\n └─ [~] Code\n[+] AWS::SQS::Queue Q Q123\n\n✨  Number of stacks with differences: 1\n' > "$FAKE/diff"; }
 fresh() {  # fresh [on 인자...]: 상태·기록 초기화 뒤 켠다
-  aw off >/dev/null 2>&1; rm -rf "$A"; rm -f "$FAKE/calls" "$FAKE/diff_code" "$FAKE/deploy_code" "$FAKE/deploy_sleep" "$FAKE/synth_code" "$FAKE/env" "$FAKE/diff_wait" "$FAKE/diff_go" "$FAKE/diff_started" "$FAKE/diff_tamper" "$R/ran"; safe_diff
+  aw off >/dev/null 2>&1; rm -rf "$A"; rm -f "$FAKE/calls" "$FAKE/diff_code" "$FAKE/deploy_code" "$FAKE/deploy_sleep" "$FAKE/synth_code" "$FAKE/synth_extra" "$FAKE/env" "$FAKE/diff_wait" "$FAKE/diff_go" "$FAKE/diff_started" "$FAKE/diff_tamper" "$R/ran"; safe_diff
   [ $# -gt 0 ] && aw on --for 1h "$@" >/dev/null
 }
 
@@ -380,6 +382,137 @@ held "diff 대기 중 프로필 줄 수정 (커밋 안 함)" to_edit
 to_account() { profile_md '- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 Demo · 폴더 infra · 계정 999999999999 · 리전 ap-northeast-2'; commit_p "계정 변경"; }
 held "diff 대기 중 줄의 계정을 바꿔 커밋" to_account
 [ "$GOT" = 4 ] && [ "$(deploys)" = 0 ] && ok "검사 중 계정을 바꿔 커밋: 배포 0회" || no "계정이 바뀌었는데 배포 (끝 코드 $GOT)" "$OUT"
+
+# ══ 독립 검증(S4) 결함 수정 ══
+# ── F1: 테스트가 있는지 모르면 배포하지 않는다 (줄 없음·빈 값·미정·맨 없음·블록 밖). `없음 (확인함)`만 테스트 없이 ──
+tests_md() {  # tests_md <블록 안의 테스트 줄, 비면 줄 없음> [블록 밖에 둘 줄]
+  { echo '# app'; [ -n "$2" ] && printf '%s\n' "$2"; echo '<!-- 37writes-kit:profile:start -->'; [ -n "$1" ] && printf '%s\n' "$1"
+    echo "$LINE"; echo '<!-- 37writes-kit:profile:end -->'; } > "$P/CLAUDE.md"; commit_p "테스트 줄"
+}
+for v in '' '- **테스트**:' '- **테스트**: 미정' '- **테스트**: 없음' '- **테스트**: `미정`'; do
+  pfresh; tests_md "$v"; pfailed "테스트 줄 [${v#- }]" "테스트"
+  [ "$(calls synth)" = 0 ] && ok "테스트 줄 [${v#- }]: synth 0회" || no "모르는 테스트 상태인데 synth"
+done
+pfresh; tests_md '' '- **테스트**: `sh t.sh`'; pfailed "테스트 줄이 프로필 블록 밖에만" "테스트 줄이 없습니다"
+[ ! -e "$P/ran" ] && [ "$(calls synth)" = 0 ] && ok "블록 밖의 테스트 줄은 읽지도 실행하지도 않음" || no "블록 밖의 테스트 줄을 실행"
+pfresh; tests_md '- **테스트**: 없음 (확인함)'
+code "테스트 없음 (확인함)" 0 pdp
+[ "$(deploys)" = 1 ] && j "$OUT" '[s["detail"] for s in d["steps"] if s["name"] == "테스트"] == ["테스트 없음 (확인함)"]' && ok "없음 (확인함): 테스트 없이 배포, steps에 남음" || no "없음 (확인함) 처리" "$OUT"
+
+# ── F5: 여러 갈래 `폴더: 명령 · 폴더: 명령` ──
+mkdir -p "$P/web" "$P/tools"
+branches() { rm -f "$P/web/ran-web" "$P/tools/ran-tools" "$P/web/ran" "$P/ran"; }
+pfresh; branches; tests_md '- **테스트**: `web: touch ran-web · tools: touch ran-tools`'
+code "여러 갈래 (백틱 하나)" 0 pdp
+[ -e "$P/web/ran-web" ] && [ -e "$P/tools/ran-tools" ] && [ "$(deploys)" = 1 ] && j "$OUT" 'len([s for s in d["steps"] if s["name"] == "테스트"]) == 2' && ok "여러 갈래: 각 폴더에서 실행 뒤 배포" || no "여러 갈래 실행" "$OUT"
+pfresh; branches; tests_md '- **테스트**: web: `touch ran-web` · tools: `touch ran-tools` · `sh t.sh`'
+code "여러 갈래 (갈래마다 백틱 + 루트 명령)" 0 pdp
+[ -e "$P/web/ran-web" ] && [ -e "$P/tools/ran-tools" ] && [ -e "$P/ran" ] && ok "갈래마다 백틱: 폴더 둘 + 루트" || no "갈래마다 백틱 실행" "$OUT"
+pfresh; branches; tests_md '- **테스트**: `web: touch ran-web · tools: false`'; pfailed "여러 갈래 중 하나 실패" "테스트 실패"
+[ -e "$P/web/ran-web" ] && [ "$(calls synth)" = 0 ] && ok "갈래 실패: 앞 갈래는 실행, synth 0회" || no "갈래 실패인데 진행"
+pfresh; branches; tests_md '- **테스트**: `nowhere: true · web: touch ran-web`'; pfailed "없는 폴더의 갈래" "폴더"
+[ ! -e "$P/web/ran-web" ] && ok "없는 폴더: 아무 테스트도 실행하지 않음" || no "없는 폴더인데 실행"
+pfresh; branches; tests_md '- **테스트**: `../other: true`'; pfailed "레포 밖 폴더의 갈래" "폴더"
+branches
+I="$T/initfmt"; mkdir -p "$I/web" "$I/infra/p1" "$I/tools"
+{ echo '<!-- 37writes-kit:profile:start -->'; grep -m1 '^- \*\*테스트\*\*:' "$S/../skills/init/SKILL.md"; echo '<!-- 37writes-kit:profile:end -->'; } > "$I/CLAUDE.md"
+GOT=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away_deploy
+tests, note = away_deploy.profile_tests(sys.argv[2])
+print([(t["dir"], t["cmd"]) for t in tests][1:] if tests else note)' "$S" "$I" 2>&1)
+[ "$GOT" = "[('web', 'pnpm test'), ('infra/p1', 'pnpm -s check'), ('tools', 'uv run pytest')]" ] && ok "init 문서의 여러 갈래 예시를 그대로 읽음" || no "init 예시 형식: $GOT"
+
+# ── F6: 리소스 이름이 Destroy·Replace여도 추가·수정이면 통과, 실제 삭제·교체는 그대로 막는다 ──
+pfresh; printf 'Stack Demo\nResources\n[+] AWS::Lambda::Function Destroy\n[+] AWS::SQS::Queue Replace Replace\n[~] AWS::Lambda::Function Replace ReplaceABC1\n └─ [~] Code\n' > "$FAKE/diff"
+code "이름이 Destroy·Replace인 추가·수정" 0 pdp
+[ "$(deploys)" = 1 ] && j "$OUT" 'd["diff"] == {"added": 2, "changed": 1}' && ok "이름의 단어는 위험으로 읽지 않음: 배포 1회" || no "이름 오탐" "$OUT"
+pblocked "이름이 Destroy인 리소스의 실제 삭제" 'Stack Demo\nResources\n[-] AWS::Lambda::Function Destroy DestroyABC destroy\n' "리소스 삭제"
+pblocked "이름이 Replace인 리소스의 실제 교체" 'Stack Demo\nResources\n[~] AWS::RDS::DBInstance Replace ReplaceABC replace\n' "리소스 교체"
+pblocked "이름 뒤의 교체 표시 (논리 ID 없음)" 'Stack Demo\nResources\n[~] AWS::RDS::DBInstance Db replace\n' "리소스 교체"
+pblocked "속성 줄의 requires replacement" 'Stack Demo\nResources\n[~] AWS::Lambda::Function Destroy\n └─ [~] FunctionName (requires replacement)\n' "리소스 교체"
+pblocked "may be replaced" 'Stack Demo\nResources\n[~] AWS::Lambda::Function Fn FnABC may be replaced\n' "리소스 교체"
+
+# ── F3: self-contained assembly만 (심볼릭 링크, assembly 밖 경로, 배포 때 명령을 실행하는 자산 → 중단) ──
+extra() { pfresh; cat > "$FAKE/synth_extra"; }
+extra <<'X'
+ln -s /etc/hosts "$out/link"
+X
+pfailed "assembly에 심볼릭 링크" "심볼릭 링크"
+[ "$(calls diff)" = 0 ] && ok "심볼릭 링크: diff 0회" || no "심볼릭 링크인데 diff"
+extra <<'X'
+mkdir "$out/../real"; ln -s ../real "$out/asset.dir"
+X
+pfailed "assembly에 폴더 심볼릭 링크" "심볼릭 링크"
+extra <<'X'
+printf '{"version":"36.0.0","artifacts":{"Demo":{"type":"aws:cloudformation:stack","environment":"aws://123456789012/ap-northeast-2","properties":{"templateFile":"../Demo.template.json"}}}}\n' > "$out/manifest.json"
+X
+pfailed "manifest의 템플릿이 assembly 밖" "밖의 경로"
+extra <<'X'
+echo '{"version":"36.0.0","files":{"a":{"source":{"path":"/etc/hosts","packaging":"file"},"destinations":{}}}}' > "$out/Demo.assets.json"
+X
+pfailed "자산 목록의 절대 경로" "밖의 경로"
+extra <<'X'
+echo '{"version":"36.0.0","dockerImages":{"a":{"source":{"directory":"../../app"},"destinations":{}}}}' > "$out/Demo.assets.json"
+X
+pfailed "자산 목록의 상위 폴더 경로" "밖의 경로"
+extra <<'X'
+echo '{"version":"36.0.0","files":{"a":{"source":{"executable":["sh","build.sh"]},"destinations":{}}}}' > "$out/Demo.assets.json"
+X
+pfailed "배포 때 명령을 실행하는 자산" "executable"
+extra <<'X'
+echo 'not json' > "$out/Demo.assets.json"
+X
+pfailed "읽을 수 없는 자산 목록" "읽지 못했습니다"
+extra <<'X'
+mkdir "$out/asset.1"; echo code > "$out/asset.1/index.js"
+echo '{"version":"36.0.0","files":{"a":{"source":{"path":"asset.1","packaging":"zip"},"destinations":{}}}}' > "$out/Demo.assets.json"
+X
+code "assembly 안의 자산은 통과" 0 pdp
+[ "$(deploys)" = 1 ] && ok "self-contained assembly: 배포 1회" || no "안쪽 자산인데 막힘" "$OUT"
+pfresh; touch "$FAKE/diff_link"; pfailed "검사 뒤 assembly에 심볼릭 링크가 생김" "합성 결과(assembly)가 바뀌었습니다"
+rm -f "$FAKE/diff_link"
+
+# ── F2: 모드는 맨 마지막에, 배포 시작과 같은 잠금 구간에서 확인한다 ──
+late() {  # late <두 번째(배포 직전) 해시 계산이 끝날 때 할 일: away|broken|none> → GOT, OUT. 배포를 띄울 때 잠금을 쥐고 있었는지는 $T/held
+  pfresh; rm -f "$T/held"
+  OUT=$(python3 -c 'import os, subprocess, sys
+S, what, held, target = sys.argv[1:5]
+sys.path.insert(0, S)
+import away, away_deploy
+real_hash, real_start, n = away_deploy.assembly_hash, away_deploy.start, [0]
+def slow_hash(path):
+    digest = real_hash(path)
+    n[0] += 1
+    if n[0] == 2 and what == "away":
+        subprocess.run(["sh", S + "/py.sh", S + "/away.py", "on", "--for", "1h"], stdout=subprocess.DEVNULL, check=True)
+    if n[0] == 2 and what == "broken":
+        os.makedirs(away.DIR, exist_ok=True)
+        open(away.STATE, "w").write("{")
+    return digest
+def spy_start(args, cwd, shell=False):
+    if "deploy" in args:
+        import fcntl
+        f = open(away.LOCK, "w")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = "free"
+        except OSError:
+            got = "held"
+        f.close()
+        open(held, "w").write(got)
+    return real_start(args, cwd, shell)
+away_deploy.assembly_hash, away_deploy.start = slow_hash, spy_start
+sys.exit(away_deploy.main(["run", "--stack", "Demo", "--cwd", target, "--profile", "dev", "--json"]))' "$S" "$1" "$T/held" "$P/infra" 2>"$T/err"); GOT=$?
+}
+late away
+[ "$GOT" = 3 ] && [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "refused" and "티켓" in d["message"]' && ok "해시 계산 도중 자리 비움으로 전환: 3, 배포 0회" || no "해시 도중 전환인데 배포 (끝 코드 $GOT)" "$OUT $(cat "$T/err")"
+expect "해시 도중 전환: 아침 목록 1건" "$(aw report --json)" 'd["count"] == 1'
+late broken
+[ "$GOT" = 4 ] && [ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "check_failed"' && ok "해시 계산 도중 상태가 깨짐: check_failed, 배포 0회" || no "해시 도중 깨짐인데 배포 (끝 코드 $GOT)" "$OUT $(cat "$T/err")"
+late none
+[ "$GOT" = 0 ] && [ "$(deploys)" = 1 ] && [ "$(cat "$T/held" 2>/dev/null)" = held ] && ok "배포 프로세스는 모드를 확인한 잠금 구간 안에서 시작" || no "배포 시작 때 잠금 없음 (끝 코드 $GOT, $(cat "$T/held" 2>/dev/null))" "$OUT $(cat "$T/err")"
+j "$OUT" '[s["name"] for s in d["steps"]][-2:] == ["재확인", "cdk deploy"] and d["result"] == "deployed"' && ok "나눠 띄운 배포도 결과·단계 모양 그대로" || no "배포 단계 모양" "$OUT"
 
 # ── 자리 비움 중: 프로필 줄이 있어도 티켓이 있어야 한다 ──
 pfresh; aw on --for 1h >/dev/null

@@ -71,7 +71,8 @@ def load_state(path=None):
 
 
 def valid_state(st):
-    """상태 내용의 형식이 맞는가 (dict, until·started가 숫자, 길이가 최대 시간 안)."""
+    """상태 내용의 형식이 맞는가 (dict, until·started가 숫자, 길이가 최대 시간 안).
+    비정상 숫자(무한대·NaN)는 길이 비교가 거짓이 되어 형식 오류다 → active()는 None, mode_now()는 판정 불가."""
     if not isinstance(st, dict):
         return False
     until, started = st.get("until"), st.get("started")

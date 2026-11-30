@@ -7,7 +7,7 @@
   `cdk diff` 검사 → 횟수를 먼저 소비하고 `cdk deploy <스택> --exclusively --require-approval never` 한 번. 실패하면 티켓을 잠근다.
 - 꺼짐(상태 파일 없음·만료·잠자기만 막기) → **프로필 경로**: 프로필의 `- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 … · 폴더 … ·
   계정 … · 리전 …` 줄(HEAD와 작업 폴더가 같아야 한다)에 적힌 스택만. 프로필의 테스트 → 실행 전용 폴더에 `cdk synth` →
-  manifest의 계정·리전 대조 → `cdk diff --app <assembly>` 검사 → 배포 직전에 모드·줄·assembly 해시 재확인 →
+  manifest의 계정·리전 대조 → `cdk diff --app <assembly>` 검사 → 배포 직전에 줄·assembly 해시·모드 재확인 →
   `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never` 한 번.
 - 판정 불가(깨진 상태·읽기 오류) → 배포하지 않는다.
 삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 있으면 배포하지 않는다. 재시도·롤백 없음.
@@ -47,6 +47,7 @@ DANGER = [
     # 배포 때 임의 코드를 실행한다 (Lambda가 데이터를 지워도 diff에는 보이지 않는다)
     (re.compile(r"\bCustom::|AWS::CloudFormation::CustomResource"), "Custom Resource 변경"),
 ]
+WORD_DANGER = {DANGER[1][0], DANGER[2][0]}   # 단어로 찾는 둘은 리소스 이름을 뺀 글자에서 찾는다 (without_names)
 
 # 프로필 경로: 프로필 블록 안의 줄 (스택마다 한 줄)
 CDK_LINE = re.compile(r"^- \*\*cdk 배포\*\*:[ \t]*(.*)$", re.M)
@@ -68,17 +69,29 @@ def find_ticket(st, key, stack, issued=None):
     return None
 
 
-def run_logged(args, cwd, log, timeout, shell=False):
-    """명령을 실행해 출력(표준 출력 + 오류)을 로그에 덧붙인다. (끝 코드 또는 None=시간 초과·실행 실패, 출력)."""
+def start(args, cwd, shell=False):
+    """명령을 띄우기만 한다 → 프로세스, 못 띄우면 OSError 객체. 끝은 run_logged(proc=…)가 기다린다.
+    (프로필 경로가 모드 확인과 배포 시작을 같은 잠금 구간에 두려고 나눴다.)"""
     try:
-        r = subprocess.run(args, cwd=cwd, shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-        code, out = r.returncode, r.stdout or ""
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace")
-        code, out = None, out + f"\n[시간 초과 {timeout}초]"
+        return subprocess.Popen(args, cwd=cwd, shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     except OSError as e:
-        code, out = None, f"[실행 실패: {e}]"
+        return e
+
+
+def run_logged(args, cwd, log, timeout, shell=False, proc=None):
+    """명령을 실행해 출력(표준 출력 + 오류)을 로그에 덧붙인다. (끝 코드 또는 None=시간 초과·실행 실패, 출력).
+    proc을 주면 이미 start()로 띄운 그 프로세스를 기다린다."""
+    proc = start(args, cwd, shell) if proc is None else proc
+    if isinstance(proc, OSError):
+        code, out = None, f"[실행 실패: {proc}]"
+    else:
+        try:
+            out = proc.communicate(timeout=timeout)[0] or ""
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code, out = None, (proc.communicate()[0] or "") + f"\n[시간 초과 {timeout}초]"
     with open(log, "a", encoding="utf-8") as f:
         f.write(away.mask_log(f"\n$ {args if isinstance(args, str) else ' '.join(args)}  (cwd {cwd})\n{out}\n[끝 코드 {code}]\n"))
     return code, out
@@ -121,13 +134,26 @@ def unread_lines(out):
     return bad
 
 
+def without_names(out):
+    """삭제·교체 단어 검사에 쓸 글자: 추가·수정 줄(`[+]`·`[~] 종류 이름 …`)에서 리소스 이름을 뺀다 (이름이 Destroy·Replace인
+    리소스를 삭제·교체로 읽지 않게). `[+]`는 종류 뒤가 모두 이름이다. `[~]`는 첫 이름만 빼고 그 뒤(논리 ID, `replace`·
+    `may be replaced` 같은 동작 표시)는 남긴다 → 동작 표시를 놓치지 않는 쪽. `[-]` 줄과 들여 쓴 속성 줄은 그대로 본다."""
+    lines = []
+    for line in out.splitlines():
+        m = re.match(r"\[([+~])\]\s+(\S+)(?:\s+(\S+))?", line)
+        if m and KINDS.fullmatch(m.group(2)):
+            line = line[:m.end(2)] + (line[m.end():] if m.group(1) == "~" else "")
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def inspect_diff(out):
     """(판정, 설명, {added, changed}). 판정: ok | none(변경 없음) | danger | unknown(형식을 모름).
     위험 패턴이 없어도 해석하지 못한 변경 줄·섹션이 하나라도 있으면 unknown이다 (아는 줄이 섞여 있어도)."""
     counts = {"added": len(re.findall(r"^\s*\[\+\]", out, re.M)), "changed": len(re.findall(r"^\s*\[~\]", out, re.M))}
-    found = []
+    found, unnamed = [], without_names(out)
     for pattern, name in DANGER:
-        if pattern.search(out) and name not in found:
+        if pattern.search(unnamed if pattern in WORD_DANGER else out) and name not in found:
             found.append(name)
     if found:
         return "danger", ", ".join(found), counts
@@ -191,8 +217,95 @@ def policy_of(root, stack, cwd):
     return found[0], None
 
 
+TEST_LINE = re.compile(r"^- \*\*테스트\*\*:[ \t]*(.*)$", re.M)
+TEST_NONE = re.compile(r"`?없음 \(확인함\)`?")
+
+
+def profile_tests(root):
+    """프로필 경로의 테스트 명령 → (명령 목록 [{dir, cmd}], 설명) 또는 (None, 이유).
+    kit 프로필 블록 안의 `- **테스트**:` 줄만 읽는다. 줄 없음·빈 값·`미정`·맨 "없음"·읽지 못함은 (None, 이유) → 배포하지 않는다
+    (테스트가 있는지 모르는 것을 통과로 치지 않는다). `없음 (확인함)`만 ([], 설명). 명령은 백틱 안에 적고, 여러 갈래는 init의
+    형식 `폴더: 명령 · 폴더: 명령`(백틱 하나에 전부, 또는 갈래마다 백틱)을 읽는다. 폴더 없는 갈래는 레포 루트.
+    티켓 경로는 away.profile_tests로 티켓을 만들 때 고정하므로 이 함수를 쓰지 않는다."""
+    try:
+        block = kitlib.profile_block(kitlib.read(os.path.join(root, "CLAUDE.md")) or "")
+    except OSError:
+        block = None
+    m = TEST_LINE.search(block or "")
+    if not m:
+        return None, "프로필 블록에 테스트 줄이 없습니다 (테스트 없이 배포하려면 `없음 (확인함)`으로 적어야 합니다)"
+    value = m.group(1).strip()
+    if TEST_NONE.match(value):
+        return [], "테스트 없음 (확인함)"
+    if not value or value.startswith(("미정", "없음", "`미정", "`없음")):
+        return None, f"프로필의 테스트 줄이 확인되지 않은 값입니다 ({value or '빈 값'}). 테스트 명령이나 `없음 (확인함)`으로 채운 뒤 다시 실행하세요"
+    tests, last = [], 0
+    for span in re.finditer(r"`([^`]+)`", value):
+        outer = re.search(r"(?:^|\s)([^\s:`]+):\s*$", value[last:span.start()])   # 백틱 앞의 `폴더:`
+        last = span.end()
+        for part in re.split(r"\s+·\s+", span.group(1).strip()):
+            inner = None if outer else re.match(r"([^\s:]+):\s+(\S.*)$", part)
+            folder = outer.group(1) if outer else inner.group(1) if inner else "."
+            cmd = (inner.group(2) if inner else part).strip()
+            where = os.path.normpath(os.path.join(root, folder))
+            if os.path.isabs(folder) or ".." in folder.replace("\\", "/").split("/") or not os.path.isdir(where):
+                return None, f"프로필 테스트 줄의 폴더가 레포 안에 없습니다: {away.mask_text(folder, 80)}"
+            if not cmd:
+                return None, "프로필 테스트 줄에 빈 명령이 있습니다"
+            tests.append({"dir": folder, "cmd": cmd})
+    if not tests:
+        return None, "프로필 테스트 줄에서 명령을 읽지 못했습니다 (명령을 `백틱`으로 감싸 적으세요)"
+    return tests, "%d개" % len(tests)
+
+
+def inside(base, target):
+    base, target = os.path.realpath(base), os.path.realpath(target)
+    return target == base or target.startswith(base + os.sep)
+
+
+def outside_refs(assembly):
+    """assembly가 자기 폴더 안의 파일만 쓰는가 → 어긋난 이유 또는 None (해시로 고정할 수 없는 입력은 받지 않는다).
+    심볼릭 링크, manifest(중첩 assembly 포함)의 템플릿·자산 목록·자산 경로와 `*.assets.json`의 자산 원본 경로가 assembly
+    폴더 밖을 가리키는 경우, 배포 때 명령을 실행해 만드는 자산(`executable`)을 막는다. 읽지 못하면 이유를 돌려준다."""
+    def bad(base, value):
+        return not isinstance(value, str) or os.path.isabs(value) or not inside(assembly, os.path.join(base, value))
+
+    try:
+        for base, dirs, files in os.walk(assembly):
+            for name in dirs + files:
+                if os.path.islink(os.path.join(base, name)):
+                    return "합성 결과(assembly)에 심볼릭 링크가 있습니다: " + away.mask_text(name, 80)
+            for name in files:
+                if name != "manifest.json" and not name.endswith(".assets.json"):
+                    continue
+                with open(os.path.join(base, name), encoding="utf-8") as f:
+                    doc = json.load(f)
+                refs = []
+                if name == "manifest.json":
+                    for artifact in (doc.get("artifacts") or {}).values():
+                        props = artifact.get("properties") or {}
+                        refs += [props[k] for k in ("templateFile", "file", "directoryName") if k in props]
+                        for entries in (artifact.get("metadata") or {}).values():
+                            refs += [e["data"]["path"] for e in entries if isinstance(e, dict) and e.get("type") == "aws:cdk:asset"
+                                     and isinstance(e.get("data"), dict) and "path" in e["data"]]
+                else:
+                    for kind, key in (("files", "path"), ("dockerImages", "directory")):
+                        for asset in (doc.get(kind) or {}).values():
+                            source = asset.get("source") or {}
+                            if "executable" in source:
+                                return "합성 결과의 자산이 배포 때 명령을 실행합니다 (executable): " + name
+                            refs += [source[key]] if key in source else []
+                for ref in refs:
+                    if bad(base, ref):
+                        return f"합성 결과({name})가 assembly 폴더 밖의 경로를 가리킵니다: {away.mask_text(str(ref), 80)}"
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
+        return f"합성 결과의 manifest·자산 목록을 읽지 못했습니다 ({type(e).__name__})"
+    return None
+
+
 def assembly_hash(path):
-    """assembly 폴더 내용(manifest·템플릿·자산)의 해시: 상대 경로 + 파일 내용. 심볼릭 링크는 따라가지 않고 대상 글자만."""
+    """assembly 폴더 내용(manifest·템플릿·자산)의 해시: 상대 경로 + 파일 내용. 심볼릭 링크가 있으면 ValueError
+    (대상 내용을 고정할 수 없다. 처음에는 outside_refs가 이유를 붙여 막고, 검사 뒤에 생긴 링크는 여기서 걸린다)."""
     h = hashlib.sha256()
     for base, dirs, files in os.walk(path):
         dirs.sort()
@@ -200,7 +313,7 @@ def assembly_hash(path):
             full = os.path.join(base, name)
             rel = os.path.relpath(full, path).replace(os.sep, "/")
             if os.path.islink(full):
-                h.update(f"L\0{rel}\0{os.readlink(full)}\0".encode("utf-8", "surrogateescape"))
+                raise ValueError(rel)
             elif os.path.isfile(full):
                 if base == path and LOCK_FILE.fullmatch(name):
                     continue
@@ -247,7 +360,7 @@ def run_profile(args, cwd, root):
     os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
 
     # 1. 테스트: 프로필의 테스트 줄
-    tests, note = away.profile_tests(root)
+    tests, note = profile_tests(root)
     if tests is None:
         return failed("테스트", note)
     if not tests:
@@ -267,9 +380,12 @@ def run_profile(args, cwd, root):
         code, _ = run_logged(CDK + ["synth", "--quiet", "--output", assembly] + profile, cwd, log, SYNTH_TIMEOUT)
         if code != 0:
             return failed("cdk synth", "cdk synth 실패 (%s)" % ("시간 초과·실행 실패" if code is None else f"끝 코드 {code}"))
+        why = outside_refs(assembly)
+        if why:
+            return failed("cdk synth", why)
         try:
             digest = assembly_hash(assembly)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             return failed("cdk synth", f"합성 결과를 읽지 못했습니다 ({type(e).__name__})")
         steps.append({"name": "cdk synth", "ok": True, "detail": "끝 코드 0"})
 
@@ -294,9 +410,23 @@ def run_profile(args, cwd, root):
             return finish("blocked_diff", 4, f"배포하지 않았습니다: {detail}. 이 요약을 사용자에게 보이세요. "
                           "사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 진행합니다", args, root, steps, counts, log)
 
-        # 5. 배포 직전 재확인: 검사하는 동안 자리 비움이 켜졌거나, 프로필 줄·합성 결과가 바뀌었으면 배포하지 않는다
+        # 5. 배포 직전 재확인: 프로필 줄·합성 결과가 바뀌었거나, 검사하는 동안 자리 비움이 켜졌으면 배포하지 않는다.
+        #    오래 걸리는 것(줄 다시 읽기, assembly 전체 해시)을 먼저 하고 모드는 맨 마지막에 본다
+        if policy_of(root, args.stack, cwd)[0] != entry:
+            return failed("재확인", "검사하는 동안 프로필의 `cdk 배포` 줄이 바뀌었습니다", counts)
+        try:
+            same = assembly_hash(assembly) == digest
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            return failed("재확인", "검사한 뒤 합성 결과(assembly)가 바뀌었습니다", counts)
+        # 6. 배포 1회: 검사한 그 결과물로. 모드 확인과 배포 시작을 같은 잠금 구간에 둔다 (away.py on이 같은 잠금을 잡는다 →
+        #    꺼짐을 확인한 뒤 배포를 띄우기 전에 자리 비움이 켜지지 못한다)
+        command, proc = CDK + ["deploy"] + target + ["--require-approval", "never"] + profile, None
         with away.state_lock():
             mode, _ = away.mode_now()
+            if mode == "off":
+                proc = start(command, cwd)
         if mode == "away":
             why = "검사하는 동안 자리 비움 모드가 켜졌습니다. 자리 비움 중의 배포는 티켓이 있어야 합니다. 배포하지 않았습니다. 다시 시도하지 말고 보류하세요"
             steps.append({"name": "재확인", "ok": False, "detail": why})
@@ -304,18 +434,8 @@ def run_profile(args, cwd, root):
             return finish("refused", 3, why, args, root, steps, counts, log)
         if mode != "off":
             return failed("재확인", "검사하는 동안 자리 비움 상태 파일을 읽을 수 없게 됐습니다", counts)
-        if policy_of(root, args.stack, cwd)[0] != entry:
-            return failed("재확인", "검사하는 동안 프로필의 `cdk 배포` 줄이 바뀌었습니다", counts)
-        try:
-            same = assembly_hash(assembly) == digest
-        except OSError:
-            same = False
-        if not same:
-            return failed("재확인", "검사한 뒤 합성 결과(assembly)가 바뀌었습니다", counts)
-        steps.append({"name": "재확인", "ok": True, "detail": "모드 꺼짐, 프로필 줄·합성 결과 그대로"})
-
-        # 6. 배포 1회: 검사한 그 결과물로
-        code, _ = run_logged(CDK + ["deploy"] + target + ["--require-approval", "never"] + profile, cwd, log, DEPLOY_TIMEOUT)
+        steps.append({"name": "재확인", "ok": True, "detail": "프로필 줄·합성 결과 그대로, 모드 꺼짐"})
+        code, _ = run_logged(command, cwd, log, DEPLOY_TIMEOUT, proc=proc)
         if code != 0:
             steps.append({"name": "cdk deploy", "ok": False, "detail": "시간 초과·실행 실패" if code is None else f"끝 코드 {code}"})
             return finish("failed", 5, "배포가 실패했습니다. 다시 시도하거나 되돌리지 말고, 로그를 읽어 실패 내용을 사용자에게 보고하세요",

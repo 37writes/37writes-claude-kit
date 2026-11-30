@@ -83,20 +83,20 @@ push가 곧 배포인 레포에서 프로필에 정책 줄을 두면, 정책 안
 
 ## 검사 통과 CDK 배포 (선택, 0.25.0)
 
-대화에서 이미 승인한 CDK 배포를 실행할 때마다 확인 창이 한 번 더 뜨는 중복을 없앤다. 프로필에 사용자가 스택마다 한 줄을 적고 커밋한다 (계정·리전까지):
+대화에서 이미 승인한 CDK 배포를 실행할 때마다 확인 창이 한 번 더 뜨는 중복을 없앤다. 프로필 블록에 스택마다 한 줄을 두고 커밋한다 (계정·리전까지). 이 줄은 사용자가 스택·폴더·계정·리전 값을 직접 말해 요청했을 때만 init 보완 절차로 그 값 그대로 적고, 에이전트가 스스로 넣거나 넓히지 않는다:
 ```
 - **cdk 배포**: 검사 통과 시 확인 없음 · 스택 ShiP1Tools · 폴더 infra/p1 · 계정 123456789012 · 리전 ap-northeast-2
 ```
 에이전트는 계획 승인 뒤 `cdk deploy` 대신 실행기를 스택마다 따로 부른다:
 ```sh
-away_deploy.py run --stack ShiP1Tools --cwd infra/p1 --profile <AWS 프로필>
+sh <kit>/scripts/py.sh <kit>/scripts/away_deploy.py run --stack ShiP1Tools --cwd infra/p1 --profile <AWS 프로필>
 ```
 - 자리 비움이 **꺼져 있을 때**만 이 경로다 (만료·잠자기만 막기 포함). 자리 비움 중이면 배포 티켓 경로(아래), 상태 파일이 깨졌거나 읽지 못하면 배포하지 않는다.
-- 순서: 줄 확인(프로필 블록 안, HEAD의 줄 = 작업 폴더의 줄, 스택·폴더 일치) → 프로필 `테스트` 명령 → 실행 전용 폴더에 `cdk synth` → 그 assembly의 스택 계정·리전이 줄과 같은지(미확정이면 중단) → `cdk diff --app <assembly>` 검사 → 배포 직전에 모드·줄·assembly 해시 재확인 → `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never` 한 번.
-- 리소스 삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 있으면 배포하지 않는다 (끝 코드 4, `blocked_diff`). 요약을 보고 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다. 테스트·synth·diff 실패, 계정·리전 불일치, 모드 불명은 `check_failed`(끝 코드 4)로 멈춘다.
+- 순서: 줄 확인(프로필 블록 안, HEAD의 줄 = 작업 폴더의 줄, 스택·폴더 일치) → 프로필 블록의 `테스트` 명령(여러 갈래 `폴더: 명령 · 폴더: 명령`은 각 폴더에서) → 실행 전용 폴더에 `cdk synth` → assembly가 자기 폴더 안의 파일만 쓰는지 → 그 assembly의 스택 계정·리전이 줄과 같은지(미확정이면 중단) → `cdk diff --app <assembly>` 검사 → 배포 직전에 줄·assembly 해시를 다시 보고, 맨 마지막에 모드를 확인한 잠금 구간 안에서 → `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never` 한 번.
+- 리소스 삭제·교체·IAM·보안 그룹·Custom Resource 변경이나 해석하지 못한 줄이 있으면 배포하지 않는다 (끝 코드 4, `blocked_diff`). 요약을 보고 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다. 테스트·synth·diff 실패, 계정·리전 불일치, 모드 불명은 `check_failed`(끝 코드 4)로 멈춘다. 테스트 줄이 없거나 빈 값·`미정`·맨 "없음"·읽지 못하는 글이어도 `check_failed`다 (`없음 (확인함)`만 테스트 없이 진행). assembly에 심볼릭 링크가 있거나 manifest·자산 목록이 assembly 폴더 밖 경로·배포 때 실행하는 명령을 가리켜도 `check_failed`. 위험 단어(destroy·replace)는 추가·수정 줄의 리소스 이름에서는 찾지 않는다.
 - 줄이 없거나 스택이 줄에 없으면 끝 코드 3 → 예전처럼 `cdk deploy` + 확인 창. `-c`·`--context` 등 다른 인자는 받지 않는다 (그런 배포도 예전처럼).
 - 실행 기록은 아침 목록의 "실행된 배포"(앱·`away.py report`)에 남는다.
-- **한계**: 줄을 에이전트가 고쳐 커밋하면 통과한다 (HEAD 대조는 커밋 안 된 수정만 막는다. 사용자가 자리에 있는지·이 실행을 승인했는지는 증명하지 못하고 harness 규칙에 기댄다). Lambda 코드가 실행 때 데이터를 지우는 경우는 diff로 알 수 없다. 가짜 `npx`로만 시험했고 실제 CDK의 `--app` 재사용·diff 출력 형식은 첫 실사용에서 확인한다. Claude Code 자체의 권한 창은 따로 뜰 수 있다. terraform·amplify·deploy.sh는 그대로 묻는다.
+- **한계**: 변경 줄 아래 들여 쓴 상세 줄은 위험 단어만 찾고 문법은 검증하지 않는다 (실제 CDK diff 출력을 본 뒤 정한다). 줄을 에이전트가 고쳐 커밋하면 통과한다 (HEAD 대조는 커밋 안 된 수정만 막는다. 사용자가 자리에 있는지·이 실행을 승인했는지는 증명하지 못하고 harness 규칙에 기댄다). Lambda 코드가 실행 때 데이터를 지우는 경우는 diff로 알 수 없다. 가짜 `npx`로만 시험했고 실제 CDK의 `--app` 재사용·diff 출력 형식은 첫 실사용에서 확인한다. Claude Code 자체의 권한 창은 따로 뜰 수 있다. terraform·amplify·deploy.sh는 그대로 묻는다.
 
 **글 속의 경로·명령** (0.25.0): `cat > 파일 <<'EOF'`처럼 따옴표 heredoc으로 일반 파일에 쓰는 본문은 글자로 본다 (본문에 `away.py`와 티켓 인자, `37writes-kit/away`·`37writes-kit/deploy` 경로가 있어도 묻지 않는다). 쓰기 대상이 보호 폴더이거나, 본문이 실행되거나(`sh <<EOF`, `python3 -c`, 따옴표 없는 heredoc), 출력이 셸로 가면 그대로 묻는다. 실행되는 본문에서 걸리면 이유에 "문서는 Write·Edit 도구로 쓴다" 안내가 붙는다.
 

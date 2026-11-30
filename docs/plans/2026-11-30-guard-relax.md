@@ -30,18 +30,18 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
   - harness 승인 규칙: 그대로 (인프라 배포는 T2 계획 승인. 이 기획은 그 뒤의 중복 창만 없앤다).
 
 ## 동작
-1. 프로필에 사용자가 한 줄을 적는다 (스택마다 계정·리전까지):
+1. 프로필에 한 줄을 둔다 (스택마다 계정·리전까지. 사용자가 스택·폴더·계정·리전 값을 직접 말해 요청했을 때만 init 보완 절차로 그 값 그대로 적고, 에이전트가 스스로 넣거나 넓히지 않는다):
    `- **cdk 배포**: 검사 통과 시 확인 없음 · 스택 ShiP1Tools · 폴더 infra/p1 · 계정 123456789012 · 리전 ap-northeast-2`
 2. 에이전트는 계획 승인을 받은 뒤 `away_deploy.py run --stack ShiP1Tools --cwd infra/p1 --profile <이름>`을 부른다. 여러 스택은 스택마다 따로 부른다. `-c`·`--context` 등 다른 인자가 필요한 배포는 실행기가 받지 않는다 → 지금처럼 `cdk deploy` + 확인 창.
 3. 실행기는 먼저 모드를 **셋으로** 읽는다: 자리 비움 유효 → 티켓 경로(지금 그대로) / 꺼짐(상태 파일 없음·만료·awake) → 프로필 경로 / 판정 불가(깨진 상태·읽기 오류) → 배포하지 않음.
-4. 프로필 경로: 프로필 줄 확인(HEAD의 CLAUDE.md와 작업 폴더의 줄이 같고 스택·폴더가 줄에 있음) → 프로필의 테스트 명령 → 실행 전용 폴더에 `cdk synth` → 그 assembly의 manifest에서 스택의 계정·리전이 줄과 같은지 확인(미확정 `unknown-account`·환경 무관 스택이면 중단) → `cdk diff --app <assembly>` 검사 → **배포 직전에 다시** 모드(여전히 꺼짐)·프로필 줄·assembly 내용 해시(manifest·템플릿·자산 목록)를 확인 → `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never --profile <이름>` 한 번.
+4. 프로필 경로: 프로필 줄 확인(HEAD의 CLAUDE.md와 작업 폴더의 줄이 같고 스택·폴더가 줄에 있음) → 프로필의 테스트 명령 → 실행 전용 폴더에 `cdk synth` → 그 assembly의 manifest에서 스택의 계정·리전이 줄과 같은지 확인(미확정 `unknown-account`·환경 무관 스택이면 중단) → `cdk diff --app <assembly>` 검사 → **배포 직전에 다시** 프로필 줄·assembly 내용 해시(manifest·템플릿·자산 목록)를 확인하고 맨 마지막에 모드(여전히 꺼짐)를 배포 시작과 같은 잠금 구간에서 확인 → `cdk deploy <스택> --app <같은 assembly> --exclusively --require-approval never --profile <이름>` 한 번.
 5. 막힌 결과는 종류를 나눠 돌려준다 (끝 코드 4는 유지하고 `result`로 구분, 앱·기존 계약을 깨지 않게):
    - `blocked_diff`(정상적으로 얻은 diff에 위험·모르는 줄): 요약을 사용자에게 보이고, 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다.
    - `check_failed`(테스트 실패·synth/diff 실행 실패·대상 불일치·모드 불명): 중단. 직접 배포를 다시 제시하지 않는다.
 6. 줄이 없거나 스택이 줄에 없으면 끝 코드 3 → 지금과 같다. 실패(5)는 재시도·롤백 없이 보고. 실행 기록은 프로필 경로도 남겨 상단바 앱 "실행된 배포"에 보인다.
 
 ## 설계
-- 변경: `scripts/away_deploy.py` — 모드 3분류(`away.py`에 꺼짐/판정 불가를 가르는 읽기 추가, 기존 `active()`는 그대로), 프로필 경로(`policy_of(repo)`), 실행 전용 assembly + 해시 재확인, 계정·리전 대조, `Custom::`·`AWS::CloudFormation::CustomResource` 위험 추가, `--profile` 통과, `result` 세분.
+- 변경: `scripts/away_deploy.py` — 모드 3분류(`away.py`에 꺼짐/판정 불가를 가르는 읽기 추가. 기존 `active()`의 본문은 그대로이고, 비정상 숫자(무한대)는 판정 불가로 읽는다), 프로필 경로(`policy_of(repo)`), 실행 전용 assembly + 해시 재확인, 계정·리전 대조, `Custom::`·`AWS::CloudFormation::CustomResource` 위험 추가, `--profile` 통과, `result` 세분.
 - 변경: `scripts/guard.py` — `ticket_reasons`·`away_reasons`·`record_reasons`: 실행기로 들어가지 않는 따옴표 heredoc 본문을 빼고 리다이렉트 대상·명령 단어로 판정. 실행되는 본문에서 걸리면 이유에 "문서는 Write·Edit로" 안내.
 - 변경: `scripts/test_guard.sh`, `scripts/test_away_deploy.sh`, `scripts/test_away.sh`(모드 3분류).
 - 변경: `skills/harness/SKILL.md`(push와 배포에 3줄 이내), `skills/init/SKILL.md`(줄 형식), `skills/release/SKILL.md`, `README.md`, `CLAUDE.md`, 버전 0.25.0.
@@ -50,7 +50,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 ## 결정 & 이유
 - 배포 창을 이름으로 풀지 않고 실행기 경로로 푼다 → 두 검토의 공통 반대. 훅 15초 안에는 diff를 못 돌린다.
 - 새 실행기를 만들지 않고 `away_deploy.py`에 경로를 더한다 → 검사·기록·잠금이 두 벌이 되지 않게.
-- 허용은 프로필 줄(레포·스택·계정·리전 opt-in), 사용자가 적는다 → 프로필 이름은 자격 증명을 고르는 방법이지 계정 식별자가 아니다 (반박 1).
+- 허용은 프로필 줄(레포·스택·계정·리전 opt-in), 사용자가 값을 직접 말해 요청했을 때만 적는다 → 프로필 이름은 자격 증명을 고르는 방법이지 계정 식별자가 아니다 (반박 1).
 - 처음에는 스택 하나로 S5 실배포 확인을 거친 뒤에 다른 스택으로 넓힌다 → `--app` 재사용이 자산까지 재합성 없이 배포하는지는 도움말로 증명되지 않는다 (반박 1).
 - 자리 비움의 티켓은 유지하고, 검사 도중 자리 비움으로 바뀌면 배포하지 않는다 → 평시 승인이 무인 배포로 이어지지 않게 (반박 2).
 - 글자 오탐은 "따옴표 heredoc으로 일반 파일에 쓰기"만 보장한다 → `python3 -c` 본문까지 글자로 보면 실제 쓰기를 놓친다 (반박 3).
@@ -63,6 +63,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - 실제 CDK diff 출력이 검사기의 아는 줄 형식과 달라 늘 `blocked_diff`가 되면 창이 줄지 않는다 (S5에서 확인).
 - Bash 훅이 묻지 않아도 Claude Code 자체 권한 창은 따로 뜰 수 있다 (S5에서 구분해 확인).
 - 예전 버전 폴더(플러그인 캐시)의 guard·실행기는 예전 동작 그대로다.
+- diff 검사는 변경 줄 아래 들여 쓴 상세 줄에서 위험 단어만 찾고 그 줄의 문법은 검증하지 않는다 (S4 F4. 실제 CDK diff 출력을 본 뒤 S5에서 정한다).
 
 ## 기획 반박
 - 검토자: Codex 워커, 모델 `global.openai.gpt-6.2-astra` (worker-start 영수증과 워커 보고가 일치, `worker-show`의 projection은 정산 뒤 비어 있음), Task `task_bf284b13a4bc`, Dispatch `ctx_33e5d8831634`, 보고서 `docs/plans/2026-11-30-guard-relax/rebuttal-codex.md`
@@ -78,7 +79,8 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
   - 결과: `test_guard.sh` 201개(기존 175 불변 + 짝 케이스 26) 통과. 해석기가 heredoc 구분자의 따옴표 여부를 기록하고, 세 규칙은 실행기로 들어가지 않는 따옴표 heredoc의 본문을 뺀 글자(명령 단어 + 쓰기 대상)로 판정한다. 따옴표 없는 heredoc은 예전처럼 본문까지 본다(ask). 안내 문구는 실행되는 본문(중첩 실행, 셸·인터프리터 heredoc, `-c`·`-e`)에서 걸렸을 때만 붙고 쓰기 대상이 걸렸을 때는 붙지 않는다
 - [x] S3. 문서·버전 (harness, init, release, README, CLAUDE.md, 0.25.0) — Coder — `claude plugin validate .` 통과, harness 170줄 이하, 줄 형식이 문서끼리 같음
   - 결과: `claude plugin validate .` 통과, harness 163줄("push와 배포"에 2줄), 프로필 줄 예시는 기획서·init·README가 같은 글자(실행기 테스트의 줄 형식과 같음). CLAUDE.md 남은 일의 "guard 완화"는 별도 기획 후보로 교체, 버전 0.25.0
-- [ ] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
+- [x] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
+  - 결과: 검증자 Codex `global.openai.gpt-6.2-astra`, Dispatch `ctx_66d437b444ed`, 보고서 `docs/plans/2026-11-30-guard-relax/validation-codex.md`. 지정 테스트는 모두 통과했고 결함 F1~F9 중 F1(테스트 줄 미정을 통과로 침)·F2(모드 확인과 배포 시작 분리)·F3(assembly 밖 입력)·F5(여러 갈래 테스트)·F6(리소스 이름 오탐)·F7(줄을 누가 적는지)·F8(README 실행 예시)·F9(`active()` 호환 설명)를 고쳤다 (`test_away_deploy.sh` 323개, `test_away.sh` 247개). F4(변경 줄 아래 상세 줄의 문법 검증)는 보류: 실제 CDK diff 출력 형식을 모르는 채로 문법을 정하면 늘 `blocked_diff`가 될 수 있어 S5에서 출력을 본 뒤 정한다
 - [ ] S5. 실사용 확인 — 나 — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
 
 ## 완료 기준
@@ -92,4 +94,5 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - 롤백: 프로필 줄을 지우면 예전 동작. 코드 롤백은 `git revert`.
 
 ## 남은 일
+- diff 검사: 변경 줄 아래 들여 쓴 상세 줄의 문법 검증 (S4 F4, S5에서 실제 CDK diff 출력을 본 뒤 정한다)
 - 별도 기획 후보: AWS 삭제 동사(`terminate-`·`remove-`·`purge-`)와 전역 옵션이 낀 IAM 명령 누락, 기밀 파일 전송(`curl --data-binary @.env`, `gh gist create .env`, `cat ~/.aws/credentials`), `rm -r` 절대 경로, git 훅 시크릿 검사
