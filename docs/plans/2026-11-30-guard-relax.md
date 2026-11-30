@@ -41,7 +41,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 6. 줄이 없거나 스택이 줄에 없으면 끝 코드 3 → 지금과 같다. 실패(5)는 재시도·롤백 없이 보고. 실행 기록은 프로필 경로도 남겨 상단바 앱 "실행된 배포"에 보인다.
 
 ## 설계
-- 변경: `scripts/away_deploy.py` — 모드 3분류(`away.py`에 꺼짐/판정 불가를 가르는 읽기 추가. 기존 `active()`의 본문은 그대로이고, 비정상 숫자(무한대)는 판정 불가로 읽는다), 프로필 경로(`policy_of(repo)`), 실행 전용 assembly + 해시 재확인, 계정·리전 대조, `Custom::`·`AWS::CloudFormation::CustomResource` 위험 추가, `--profile` 통과, `result` 세분.
+- 변경: `scripts/away_deploy.py` — 모드 3분류(`away.py`에 꺼짐/판정 불가를 가르는 읽기 추가. 기존 `active()`는 그대로이고, 비정상 숫자(무한대·NaN)가 하나라도 있으면 평시 경로는 판정 불가로 읽는다), 프로필 경로(`policy_of(repo)`), 실행 전용 assembly + 해시 재확인, 계정·리전 대조, `Custom::`·`AWS::CloudFormation::CustomResource` 위험 추가, `--profile` 통과, `result` 세분.
 - 변경: `scripts/guard.py` — `ticket_reasons`·`away_reasons`·`record_reasons`: 실행기로 들어가지 않는 따옴표 heredoc 본문을 빼고 리다이렉트 대상·명령 단어로 판정. 실행되는 본문에서 걸리면 이유에 "문서는 Write·Edit로" 안내.
 - 변경: `scripts/test_guard.sh`, `scripts/test_away_deploy.sh`, `scripts/test_away.sh`(모드 3분류).
 - 변경: `skills/harness/SKILL.md`(push와 배포에 3줄 이내), `skills/init/SKILL.md`(줄 형식), `skills/release/SKILL.md`, `README.md`, `CLAUDE.md`, 버전 0.25.0.
@@ -64,6 +64,9 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - Bash 훅이 묻지 않아도 Claude Code 자체 권한 창은 따로 뜰 수 있다 (S5에서 구분해 확인).
 - 예전 버전 폴더(플러그인 캐시)의 guard·실행기는 예전 동작 그대로다.
 - diff 검사는 변경 줄 아래 들여 쓴 상세 줄에서 위험 단어만 찾고 그 줄의 문법은 검증하지 않는다 (S4 F4. 실제 CDK diff 출력을 본 뒤 S5에서 정한다).
+- 윈도우는 `state.lock`이 없어(`fcntl` 없음 → 잠금 없이 진행) 모드 확인과 배포 시작 사이를 순서로만 좁힌다 (재검증 R4, 코드는 그대로). 윈도우에서도 `away.py on`은 자리 비움을 켠다: 전원·뚜껑 점검과 `caffeinate`만 macOS 전용이고 상태 파일·거절·보류는 OS와 상관없이 동작한다. 그래서 윈도우에서는 모드 확인 직후 자리 비움이 켜지면 그 배포 1회가 시작될 수 있다. 윈도우 실기는 시험하지 않았다.
+- 명령을 실행하는 자산(`source.executable`)이 있는 CDK 앱은 프로필 경로에서 늘 `check_failed`다 (배포 때 만드는 산출물은 해시로 고정할 수 없다) → 예전처럼 `cdk deploy` + 확인 창. newOpen이 해당하는지는 S5에서 확인한다.
+- 테스트 줄은 값 전체가 해석될 때만 받으므로, 백틱 밖에 설명이 붙은 기존 프로필 줄은 `check_failed`가 된다 (줄을 고친 뒤 다시 실행).
 
 ## 기획 반박
 - 검토자: Codex 워커, 모델 `global.openai.gpt-6.2-astra` (worker-start 영수증과 워커 보고가 일치, `worker-show`의 projection은 정산 뒤 비어 있음), Task `task_bf284b13a4bc`, Dispatch `ctx_33e5d8831634`, 보고서 `docs/plans/2026-11-30-guard-relax/rebuttal-codex.md`
@@ -80,7 +83,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - [x] S3. 문서·버전 (harness, init, release, README, CLAUDE.md, 0.25.0) — Coder — `claude plugin validate .` 통과, harness 170줄 이하, 줄 형식이 문서끼리 같음
   - 결과: `claude plugin validate .` 통과, harness 163줄("push와 배포"에 2줄), 프로필 줄 예시는 기획서·init·README가 같은 글자(실행기 테스트의 줄 형식과 같음). CLAUDE.md 남은 일의 "guard 완화"는 별도 기획 후보로 교체, 버전 0.25.0
 - [x] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
-  - 결과: 검증자 Codex `global.openai.gpt-6.2-astra`, Dispatch `ctx_66d437b444ed`, 보고서 `docs/plans/2026-11-30-guard-relax/validation-codex.md`. 지정 테스트는 모두 통과했고 결함 F1~F9 중 F1(테스트 줄 미정을 통과로 침)·F2(모드 확인과 배포 시작 분리)·F3(assembly 밖 입력)·F5(여러 갈래 테스트)·F6(리소스 이름 오탐)·F7(줄을 누가 적는지)·F8(README 실행 예시)·F9(`active()` 호환 설명)를 고쳤다 (`test_away_deploy.sh` 323개, `test_away.sh` 247개). F4(변경 줄 아래 상세 줄의 문법 검증)는 보류: 실제 CDK diff 출력 형식을 모르는 채로 문법을 정하면 늘 `blocked_diff`가 될 수 있어 S5에서 출력을 본 뒤 정한다
+  - 결과: 검증자 Codex `global.openai.gpt-6.2-astra`, Dispatch `ctx_66d437b444ed`, 보고서 `docs/plans/2026-11-30-guard-relax/validation-codex.md`. 지정 테스트는 모두 통과했고 결함 F1~F9 중 F1(테스트 줄 미정을 통과로 침)·F2(모드 확인과 배포 시작 분리)·F3(assembly 밖 입력)·F5(여러 갈래 테스트)·F6(리소스 이름 오탐)·F7(줄을 누가 적는지)·F8(README 실행 예시)·F9(`active()` 호환 설명)를 고쳤다 (`test_away_deploy.sh` 323개, `test_away.sh` 247개). F4(변경 줄 아래 상세 줄의 문법 검증)는 보류: 실제 CDK diff 출력 형식을 모르는 채로 문법을 정하면 늘 `blocked_diff`가 될 수 있어 S5에서 출력을 본 뒤 정한다. 재검증(Dispatch ctx_05b96c87af4d) R1~R6 중 R1·R2·R3·R5·R6 수정, R4 는 한계로 기록 (R1: 추가·수정 줄에서 이름 토큰 둘까지만 빼고 뒤의 글자는 검사, R2: manifest의 `cdk:asset-manifest`가 가리킨 자산 목록을 따라 읽음, R3: 테스트 줄은 값 전체가 해석될 때만·폴더는 realpath가 레포 안, R5: 시간 제한 뒤 기다리지 않음, R6: `mode_now`가 비정상 숫자를 판정 불가로)
 - [ ] S5. 실사용 확인 — 나 — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
 
 ## 완료 기준

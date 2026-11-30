@@ -26,7 +26,7 @@ harness가 이 파일을 경로로 읽었으면 그 요청을 인자로 보고, 
 sh <scripts>/py.sh <scripts>/away_deploy.py run --stack <스택> --cwd <cdk 앱 폴더> [--profile <AWS 프로필>]   # 스택마다 따로, 계획 승인 뒤
 ```
 - 실행기가 프로필의 테스트 → 실행 전용 폴더에 `cdk synth` → 계정·리전 대조 → `cdk diff` 검사 → 같은 assembly로 `cdk deploy` 1회를 한다 (확인 창 없음). 끝 코드 0이면 배포 뒤 확인(핵심 기능)을 잇는다.
-- 3(줄·스택 없음)·4 `blocked_diff`(위험하거나 모르는 변경)는 요약을 보이고 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다. 4 `check_failed`·5(배포 실패)는 멈추고 보고한다 (재시도·롤백 없음).
+- 3(줄·스택 없음)·4 `blocked_diff`(위험하거나 모르는 변경)는 요약을 보이고 사용자가 원하면 `cdk deploy`를 직접 불러 확인 창으로 간다. 4 `check_failed`·5(배포 실패)는 멈추고 보고한다 (재시도·롤백 없음). 명령을 실행하는 자산(`source.executable`)이 있는 앱은 이 경로에서 늘 `check_failed`다 → 예전처럼 `cdk deploy` + 확인 창.
 - 줄이 없는 스택, `-c`·`--context` 등 다른 인자가 필요한 배포는 예전처럼 배포 승인 뒤 `cdk deploy` + 확인 창.
 
 ## 1. 사전 점검 (모든 배포 방식 공통)

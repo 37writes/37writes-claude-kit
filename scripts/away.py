@@ -17,6 +17,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -71,8 +72,8 @@ def load_state(path=None):
 
 
 def valid_state(st):
-    """상태 내용의 형식이 맞는가 (dict, until·started가 숫자, 길이가 최대 시간 안).
-    비정상 숫자(무한대·NaN)는 길이 비교가 거짓이 되어 형식 오류다 → active()는 None, mode_now()는 판정 불가."""
+    """상태 내용의 형식이 맞는가 (dict, until·started가 숫자, 길이가 최대 시간 안). active()의 계약이라 바꾸지 않는다.
+    비정상 숫자(무한대·NaN)는 길이 비교에 따라 통과하기도 한다 (started만 무한대 등). 평시 경로는 mode_now()가 따로 거른다."""
     if not isinstance(st, dict):
         return False
     until, started = st.get("until"), st.get("started")
@@ -91,6 +92,7 @@ def active(now=None):
 
 def mode_now(now=None):
     """자리 비움 판정을 셋으로: ("away", 상태) 유효 / ("off", None) 상태 파일 없음·만료 / ("unknown", None) 깨짐·형식 오류·읽기 오류.
+    started·until에 비정상 숫자(무한대·NaN)가 하나라도 있으면 판정 불가로 읽는다 (active()는 그대로: valid_state만 본다).
     active()는 꺼짐과 판정 불가를 둘 다 None으로 돌려준다. 꺼져 있을 때만 해도 되는 일(away_deploy.py의 프로필 경로)이 이 구분을 쓴다.
     잠자기 방지(awake.json)는 자리 비움이 아니라서 보지 않는다 (꺼짐과 같다)."""
     try:
@@ -101,6 +103,11 @@ def mode_now(now=None):
     except (OSError, ValueError):
         return "unknown", None
     if not valid_state(st):
+        return "unknown", None
+    try:
+        if not all(math.isfinite(st[k]) for k in ("started", "until")):
+            return "unknown", None
+    except OverflowError:   # float로 못 바꾸는 큰 정수
         return "unknown", None
     now = time.time() if now is None else now
     return ("away", st) if now < st["until"] else ("off", None)

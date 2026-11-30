@@ -415,13 +415,20 @@ pfresh; branches; tests_md '- **테스트**: `nowhere: true · web: touch ran-we
 pfresh; branches; tests_md '- **테스트**: `../other: true`'; pfailed "레포 밖 폴더의 갈래" "폴더"
 branches
 I="$T/initfmt"; mkdir -p "$I/web" "$I/infra/p1" "$I/tools"
-{ echo '<!-- 37writes-kit:profile:start -->'; grep -m1 '^- \*\*테스트\*\*:' "$S/../skills/init/SKILL.md"; echo '<!-- 37writes-kit:profile:end -->'; } > "$I/CLAUDE.md"
+# init 문서의 줄은 `명령` | `여러 갈래 예시` (설명) 꼴의 안내다. 여러 갈래 예시(둘째 백틱)만 값으로 넣는다 (값 전체가 해석돼야 한다, R3)
+{ echo '<!-- 37writes-kit:profile:start -->'; grep -m1 '^- \*\*테스트\*\*:' "$S/../skills/init/SKILL.md" | sed 's/^\(- \*\*테스트\*\*: \)`[^`]*` | \(`[^`]*`\).*/\1\2/'; echo '<!-- 37writes-kit:profile:end -->'; } > "$I/CLAUDE.md"
 GOT=$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import away_deploy
 tests, note = away_deploy.profile_tests(sys.argv[2])
-print([(t["dir"], t["cmd"]) for t in tests][1:] if tests else note)' "$S" "$I" 2>&1)
+print([(t["dir"], t["cmd"]) for t in tests] if tests else note)' "$S" "$I" 2>&1)
 [ "$GOT" = "[('web', 'pnpm test'), ('infra/p1', 'pnpm -s check'), ('tools', 'uv run pytest')]" ] && ok "init 문서의 여러 갈래 예시를 그대로 읽음" || no "init 예시 형식: $GOT"
+grep -m1 '^- \*\*테스트\*\*:' "$S/../skills/init/SKILL.md" > "$T/initline"; { echo '<!-- 37writes-kit:profile:start -->'; cat "$T/initline"; echo '<!-- 37writes-kit:profile:end -->'; } > "$I/CLAUDE.md"
+GOT=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away_deploy
+print(away_deploy.profile_tests(sys.argv[2])[0])' "$S" "$I" 2>&1)
+[ "$GOT" = None ] && ok "init 문서의 안내 줄(설명 글이 붙은 채)은 받지 않음" || no "안내 줄을 값으로 받음: $GOT"
 
 # ── F6: 리소스 이름이 Destroy·Replace여도 추가·수정이면 통과, 실제 삭제·교체는 그대로 막는다 ──
 pfresh; printf 'Stack Demo\nResources\n[+] AWS::Lambda::Function Destroy\n[+] AWS::SQS::Queue Replace Replace\n[~] AWS::Lambda::Function Replace ReplaceABC1\n └─ [~] Code\n' > "$FAKE/diff"
@@ -513,6 +520,114 @@ late broken
 late none
 [ "$GOT" = 0 ] && [ "$(deploys)" = 1 ] && [ "$(cat "$T/held" 2>/dev/null)" = held ] && ok "배포 프로세스는 모드를 확인한 잠금 구간 안에서 시작" || no "배포 시작 때 잠금 없음 (끝 코드 $GOT, $(cat "$T/held" 2>/dev/null))" "$OUT $(cat "$T/err")"
 j "$OUT" '[s["name"] for s in d["steps"]][-2:] == ["재확인", "cdk deploy"] and d["result"] == "deployed"' && ok "나눠 띄운 배포도 결과·단계 모양 그대로" || no "배포 단계 모양" "$OUT"
+
+# ══ 재검증 (R1~R6) ══
+# ── R1: 추가·수정 줄에서 빼는 것은 이름 토큰(이름, 논리 ID)뿐. 그 뒤의 교체·삭제 표시는 검사에 남는다 (프로필·티켓 두 경로) ──
+for case in '추가 줄 뒤의 replace|[+] AWS::RDS::DBInstance Db DbABC123 replace|리소스 교체' \
+            '추가 줄 뒤의 (requires replacement)|[+] AWS::Lambda::Function Fn FnABC123 (requires replacement)|리소스 교체' \
+            '추가 줄 뒤의 destroy|[+] AWS::DynamoDB::Table Users UsersABC destroy|리소스 삭제' \
+            '추가 줄 뒤의 may be replaced|[+] AWS::S3::Bucket B B1 may be replaced|리소스 교체' \
+            '추가 줄의 이름 뒤 replace (논리 ID 없음)|[+] AWS::S3::Bucket B replace|리소스 교체' \
+            '추가 줄의 종류 뒤 (replace)|[+] AWS::S3::Bucket (replace)|리소스 교체' \
+            '수정 줄 논리 ID 뒤의 destroy|[~] AWS::S3::Bucket Replace Replace destroy|리소스 삭제'; do
+  d=${case%%|*}; rest=${case#*|}
+  pblocked "$d" "Stack Demo\nResources\n${rest%%|*}\n" "${rest#*|}"
+  blocked "티켓: $d" "Stack Demo\nResources\n${rest%%|*}\n" "${rest#*|}"
+done
+GOT=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from away_deploy import without_names
+print(without_names("[+] AWS::Lambda::Function Fn LogicalId LABEL"))' "$S" 2>&1)
+[ "$GOT" = "[+] AWS::Lambda::Function LABEL" ] && ok "without_names: 이름 토큰 둘만 빼고 뒤는 남김" || no "without_names: $GOT"
+fresh --ticket "$R::Demo"; printf 'Stack Demo\nResources\n[+] AWS::Lambda::Function Destroy\n[+] AWS::SQS::Queue Replace Replace\n[~] AWS::Lambda::Function Replace ReplaceABC1\n └─ [~] Code\n' > "$FAKE/diff"
+code "티켓: 이름이 Destroy·Replace인 추가·수정" 0 dp run --stack Demo --cwd "$R/infra" --json
+[ "$(deploys)" = 1 ] && ok "티켓: 이름의 단어는 위험으로 읽지 않음" || no "티켓: 이름 오탐" "$OUT"
+
+# ── R2: manifest의 cdk:asset-manifest 아티팩트가 가리키는 자산 목록을 따라 읽는다 (이름 접미사와 상관없이) ──
+manifest() {  # manifest <자산 목록 file 값(JSON 글자)> : 스택 + 자산 목록 아티팩트가 있는 manifest를 쓰는 synth_extra 줄
+  printf '%s\n' "printf '%s\\n' '{\"version\":\"36.0.0\",\"artifacts\":{\"Demo.assets\":{\"type\":\"cdk:asset-manifest\",\"properties\":{\"file\":$1}},\"Demo\":{\"type\":\"aws:cloudformation:stack\",\"environment\":\"aws://123456789012/ap-northeast-2\",\"properties\":{\"templateFile\":\"Demo.template.json\"}}}}' > \"\$out/manifest.json\""
+}
+pfresh; { manifest '"assets-list.json"'; cat <<'X'
+echo '{"version":"36.0.0","files":{"a":{"source":{"path":"/etc/hosts","packaging":"file"},"destinations":{}}}}' > "$out/assets-list.json"
+X
+} > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록(다른 이름)의 절대 경로" "밖의 경로"
+pfresh; { manifest '"assets-list.json"'; cat <<'X'
+echo '{"version":"36.0.0","files":{"a":{"source":{"executable":["sh","build.sh"]},"destinations":{}}}}' > "$out/assets-list.json"
+X
+} > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록의 executable" "executable"
+pfresh; manifest '"assets-list.json"' > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록이 없음" "읽지 못했습니다"
+[ "$(calls diff)" = 0 ] && ok "가리킨 자산 목록 없음: diff 0회" || no "자산 목록이 없는데 diff"
+pfresh; { manifest '"assets-list.json"'; echo 'echo "not json" > "$out/assets-list.json"'; } > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록이 JSON이 아님" "읽지 못했습니다"
+pfresh; { manifest '"assets-list.json"'; echo 'mkdir "$out/assets-list.json"'; } > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록을 읽을 수 없음 (폴더)" "읽지 못했습니다"
+pfresh; manifest '"../assets-list.json"' > "$FAKE/synth_extra"
+pfailed "manifest가 가리킨 자산 목록이 assembly 밖" "밖"
+pfresh; manifest '7' > "$FAKE/synth_extra"
+pfailed "자산 목록 경로가 글자가 아님" "자산 목록"
+pfresh; { manifest '"assets-list.json"'; cat <<'X'
+mkdir "$out/asset.1"; echo code > "$out/asset.1/index.js"
+echo '{"version":"36.0.0","files":{"a":{"source":{"path":"asset.1","packaging":"zip"},"destinations":{}}}}' > "$out/assets-list.json"
+echo '{"version":"36.0.0","files":{}}' > "$out/Example.assets.json"
+X
+} > "$FAKE/synth_extra"
+code "manifest가 가리킨 목록의 안쪽 자산은 통과" 0 pdp
+[ "$(deploys)" = 1 ] && ok "가리킨 자산 목록 + 접미사 목록 둘 다 정상: 배포 1회" || no "안쪽 자산인데 막힘" "$OUT"
+pfresh; { manifest '"assets-list.json"'; cat <<'X'
+echo '{"version":"36.0.0","files":{}}' > "$out/assets-list.json"
+echo '{"version":"36.0.0","files":{"a":{"source":{"path":"/etc/hosts"},"destinations":{}}}}' > "$out/Example.assets.json"
+X
+} > "$FAKE/synth_extra"
+pfailed "접미사로 찾은 목록도 계속 검사 (합집합)" "밖의 경로"
+
+# ── R3: 테스트 줄은 값 전체가 해석될 때만 (일부만 실행하지 않는다) ──
+whole() {  # whole <설명> <테스트 줄>: check_failed, 테스트·synth 0회
+  pfresh; branches; tests_md "$2"; pfailed "$1" "테스트"
+  [ ! -e "$P/web/ran-web" ] && [ ! -e "$P/tools/ran-tools" ] && [ ! -e "$P/ran" ] && [ "$(calls synth)" = 0 ] && ok "$1: 테스트 0건 실행, synth 0회" || no "$1: 일부 실행 또는 진행"
+}
+whole "갈래의 빈 명령 (백틱 안이 빔)" '- **테스트**: web: `touch ran-web` · tools: ``'
+whole "없음 (확인함) 뒤에 다른 글자" '- **테스트**: 없음 (확인함) 여부 미정'
+whole "백틱 없음 (확인함) 뒤에 다른 글자" '- **테스트**: `없음 (확인함)` · `sh t.sh` 는 나중에'
+whole "한 백틱 안의 빈 중간 갈래" '- **테스트**: `web: touch ran-web ·  · tools: touch ran-tools`'
+whole "한 백틱 안의 빈 명령 갈래" '- **테스트**: `web: touch ran-web · tools:`'
+whole "빈 폴더" '- **테스트**: `: touch ran · web: touch ran-web`'
+whole "백틱 뒤에 남은 글자" '- **테스트**: `sh t.sh` 그리고 수동 확인'
+whole "백틱 앞에 해석 안 된 글자" '- **테스트**: 먼저 `sh t.sh`'
+whole "백틱 밖의 명령" '- **테스트**: `sh t.sh` · npm test'
+whole "끝에 남은 구분자" '- **테스트**: `sh t.sh` ·'
+whole "닫히지 않은 백틱" '- **테스트**: `sh t.sh` · `touch ran-web'
+ln -s "$T" "$P/outlink"; mkdir -p "$T/outside"; ln -s "$T/outside" "$P/web/out"
+whole "심볼릭 링크로 레포 밖을 가리키는 폴더" '- **테스트**: `outlink: touch ran-out`'
+whole "하위 심볼릭 링크로 레포 밖을 가리키는 폴더" '- **테스트**: `web/out: touch ran-out`'
+[ ! -e "$T/ran-out" ] && [ ! -e "$T/outside/ran-out" ] && ok "레포 밖 폴더에서 실행하지 않음" || no "레포 밖 폴더에서 실행"
+rm -f "$P/outlink" "$P/web/out"
+ln -s web "$P/inlink"
+pfresh; branches; tests_md '- **테스트**: `inlink: touch ran-web`, `sh t.sh`'
+code "레포 안을 가리키는 링크 폴더 + 쉼표로 나눈 명령" 0 pdp
+[ -e "$P/web/ran-web" ] && [ -e "$P/ran" ] && [ "$(deploys)" = 1 ] && ok "값 전체가 해석되면 모두 실행 뒤 배포" || no "정상 줄인데 막힘" "$OUT"
+rm -f "$P/inlink"; branches
+pfresh; tests_md '- **테스트**: `없음 (확인함)`'
+code "백틱으로 감싼 없음 (확인함)" 0 pdp
+
+# ── R5: 시간 제한 뒤에는 손자 프로세스가 출력을 쥐고 있어도 기다리지 않는다 ──
+GOT=$(python3 -c 'import sys, time
+sys.path.insert(0, sys.argv[1])
+import away_deploy as d
+t = time.monotonic()
+code, out = d.run_logged(["sh", "-c", "echo before; sleep 1.4 & wait"], ".", sys.argv[2], .15)
+took = time.monotonic() - t
+print("ok" if code is None and took < 0.5 and "before" in out and "시간 초과" in out else "bad %r %.2f %r" % (code, took, out))' "$S" "$T/r5.log" 2>&1)
+[ "$GOT" = ok ] && grep -q '시간 초과' "$T/r5.log" && ok "시간 제한 0.15초: 0.5초 안에 돌아오고 그때까지의 출력·시간 초과가 로그에" || no "시간 제한 뒤 대기: $GOT"
+
+# ── R6: 상태의 한 필드만 무한대여도 평시 경로로 배포하지 않는다 ──
+pfresh; mkdir -p "$A"
+python3 -c 'import sys,time; open(sys.argv[1], "w").write("{\"started\": 1e309, \"until\": %d}" % (time.time() + 3600))' "$A/state.json"
+pfailed "상태의 started만 무한대" "모드를 판정할 수 없습니다"
+[ "$(calls synth)" = 0 ] && ok "started만 무한대: synth·deploy 0회" || no "비정상 상태인데 진행"
+rm -f "$A/state.json"
 
 # ── 자리 비움 중: 프로필 줄이 있어도 티켓이 있어야 한다 ──
 pfresh; aw on --for 1h >/dev/null

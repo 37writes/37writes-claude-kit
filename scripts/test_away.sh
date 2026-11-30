@@ -212,7 +212,7 @@ expect "형식이 다른 상태 파일은 무효" "$(aw status --json)" 'd["acti
 reset
 
 # ── 모드 3분류 (0.25.0, away.mode_now): 꺼짐과 판정 불가를 가른다. active()는 둘 다 None.
-#    0.24까지와 다른 점 하나: 비정상 숫자(무한대)는 판정 불가로 읽는다 (예전에는 유효한 자리 비움이었다) ──
+#    비정상 숫자(무한대·NaN)가 started·until 중 하나라도 있으면 mode_now()는 판정 불가로 읽는다 (active()는 그대로) ──
 mode() {  # mode <설명> <기대: away|off|unknown> : mode_now()의 판정과 active()가 예전 뜻(유효할 때만 상태)인지
   got=$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
@@ -242,6 +242,20 @@ rm -f "$A/state.json"; mkdir "$A/state.json";      mode "읽기 오류 (파일 �
 rmdir "$A/state.json"
 echo '{"started": 1e309, "until": 1e309}' > "$A/state.json"; mode "비정상 숫자 (무한대)" unknown
 echo '{"started": 0, "until": NaN}' > "$A/state.json";       mode "비정상 숫자 (NaN)" unknown
+# R6: 한 필드만 무한대면 valid_state는 통과한다 (active()의 계약은 그대로). mode_now()만 판정 불가로 읽는다
+python3 -c 'import sys,time; open(sys.argv[1], "w").write("{\"started\": 1e309, \"until\": %d}" % (time.time() + 3600))' "$A/state.json"
+got=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away
+m, st = away.mode_now()
+print(m, "state" if st else "none", "active" if away.active() else "inactive")' "$S" 2>&1)
+[ "$got" = "unknown none active" ] && ok "mode_now: started만 무한대 → unknown (active()는 예전 그대로 유효)" || no "mode_now: started만 무한대: got='$got'"
+python3 -c 'import sys,time; open(sys.argv[1], "w").write("{\"started\": %d, \"until\": %s}" % (time.time(), "9" * 400))' "$A/state.json"
+got=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away
+print(away.mode_now()[0])' "$S" 2>&1)
+[ "$got" = unknown ] && ok "mode_now: float로 못 바꾸는 큰 정수 → unknown" || no "mode_now: 큰 정수: got='$got'"
 if [ "$(id -u)" != 0 ]; then
   state_json "$A/state.json" -60 3600; chmod 000 "$A/state.json"; mode "읽기 오류 (권한 없음)" unknown
   chmod 600 "$A/state.json"

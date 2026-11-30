@@ -34,6 +34,7 @@ TEST_TIMEOUT = 20 * 60
 SYNTH_TIMEOUT = 10 * 60
 DIFF_TIMEOUT = 10 * 60
 DEPLOY_TIMEOUT = 60 * 60
+KILL_WAIT = 5   # 시간 초과로 끝낸 프로세스의 정리를 기다리는 최대 초
 CDK = ["npx", "cdk"]
 
 NO_CHANGES = re.compile(r"There were no differences|Number of stacks with differences:\s*0\b")
@@ -89,9 +90,20 @@ def run_logged(args, cwd, log, timeout, shell=False, proc=None):
         try:
             out = proc.communicate(timeout=timeout)[0] or ""
             code = proc.returncode
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
+            # 끝내고 나서 출력이 닫히기를 기다리지 않는다 (손자 프로세스가 파이프를 쥐고 있으면 그 프로세스가 끝날 때까지
+            # 돌아오지 못한다). 그때까지 읽은 출력만 쓰고, 프로세스 정리도 KILL_WAIT초까지만 기다린다.
             proc.kill()
-            code, out = None, (proc.communicate()[0] or "") + f"\n[시간 초과 {timeout}초]"
+            try:
+                proc.wait(timeout=KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+            out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace")
+            code, out = None, out + f"\n[시간 초과 {timeout}초]"
     with open(log, "a", encoding="utf-8") as f:
         f.write(away.mask_log(f"\n$ {args if isinstance(args, str) else ' '.join(args)}  (cwd {cwd})\n{out}\n[끝 코드 {code}]\n"))
     return code, out
@@ -134,15 +146,26 @@ def unread_lines(out):
     return bad
 
 
+NAME = re.compile(r"[A-Za-z0-9][\w./@-]*")
+MARK_WORDS = {"destroy", "replace", "replaced", "orphan", "may", "will", "be", "requires", "replacement"}   # CDK가 소문자로 적는 동작 표시
+
+
 def without_names(out):
-    """삭제·교체 단어 검사에 쓸 글자: 추가·수정 줄(`[+]`·`[~] 종류 이름 …`)에서 리소스 이름을 뺀다 (이름이 Destroy·Replace인
-    리소스를 삭제·교체로 읽지 않게). `[+]`는 종류 뒤가 모두 이름이다. `[~]`는 첫 이름만 빼고 그 뒤(논리 ID, `replace`·
-    `may be replaced` 같은 동작 표시)는 남긴다 → 동작 표시를 놓치지 않는 쪽. `[-]` 줄과 들여 쓴 속성 줄은 그대로 본다."""
+    """삭제·교체 단어 검사에 쓸 글자: 추가·수정 줄(`[+]`·`[~] 종류 <구성 경로 이름> <논리 ID> …`)에서 리소스 이름 토큰만 뺀다
+    (이름이 Destroy·Replace인 리소스를 삭제·교체로 읽지 않게). 빼는 것은 종류 바로 뒤의 토큰 최대 둘(이름, 논리 ID)이고
+    그 뒤의 글자(괄호 설명, `replace`·`may be replaced` 같은 동작 표시)는 전부 남긴다. 이름처럼 생기지 않은 토큰(괄호·기호가
+    섞임)이나 소문자 동작 단어를 만나면 거기서부터는 빼지 않는다 → 이름 수를 확신하지 못하면 원문을 검사한다 (오탐은 허용,
+    놓침은 불가. 이름이 소문자 `replace`인 리소스는 막힌다). `[-]` 줄과 들여 쓴 속성 줄은 그대로 본다."""
     lines = []
     for line in out.splitlines():
-        m = re.match(r"\[([+~])\]\s+(\S+)(?:\s+(\S+))?", line)
-        if m and KINDS.fullmatch(m.group(2)):
-            line = line[:m.end(2)] + (line[m.end():] if m.group(1) == "~" else "")
+        m = re.match(r"\[[+~]\]\s+(\S+)", line)
+        if m and KINDS.fullmatch(m.group(1)):
+            end = m.end()
+            for token in list(re.finditer(r"\S+", line[end:]))[:2]:
+                if not NAME.fullmatch(token.group()) or token.group() in MARK_WORDS:
+                    break
+                end = m.end() + token.end()
+            line = line[:m.end()] + line[end:]
         lines.append(line)
     return "\n".join(lines)
 
@@ -218,14 +241,23 @@ def policy_of(root, stack, cwd):
 
 
 TEST_LINE = re.compile(r"^- \*\*테스트\*\*:[ \t]*(.*)$", re.M)
-TEST_NONE = re.compile(r"`?없음 \(확인함\)`?")
+TEST_NONE = re.compile(r"`없음 \(확인함\)`|없음 \(확인함\)")
+TEST_ITEM = re.compile(r"(?:([^\s:`·,]+):[ \t]*)?`([^`]*)`")   # [폴더:] `명령`
+TEST_SEP = re.compile(r"\s*[·,]\s*")
+
+
+def inside(base, target):
+    base, target = os.path.realpath(base), os.path.realpath(target)
+    return target == base or target.startswith(base + os.sep)
 
 
 def profile_tests(root):
     """프로필 경로의 테스트 명령 → (명령 목록 [{dir, cmd}], 설명) 또는 (None, 이유).
-    kit 프로필 블록 안의 `- **테스트**:` 줄만 읽는다. 줄 없음·빈 값·`미정`·맨 "없음"·읽지 못함은 (None, 이유) → 배포하지 않는다
-    (테스트가 있는지 모르는 것을 통과로 치지 않는다). `없음 (확인함)`만 ([], 설명). 명령은 백틱 안에 적고, 여러 갈래는 init의
-    형식 `폴더: 명령 · 폴더: 명령`(백틱 하나에 전부, 또는 갈래마다 백틱)을 읽는다. 폴더 없는 갈래는 레포 루트.
+    kit 프로필 블록 안의 `- **테스트**:` 줄만 읽고, **값 전체가 해석될 때만** 받는다 (일부만 실행하지 않는다). 줄 없음·빈 값·
+    `미정`·맨 "없음"·해석 안 된 글자가 남음은 (None, 이유) → 배포하지 않는다 (테스트가 있는지 모르는 것을 통과로 치지 않는다).
+    값 전체가 정확히 `없음 (확인함)`일 때만 ([], 설명). 명령은 백틱 안에 적고 여러 개는 `·`나 `,`로 나눈다. 여러 갈래는 init의
+    형식 `폴더: 명령 · 폴더: 명령`(백틱 하나에 전부, 또는 갈래마다 `폴더: \`명령\``)을 읽는다. 폴더 없는 갈래는 레포 루트.
+    빈 명령·빈 폴더가 하나라도 있으면 줄 전체가 실패다. 폴더는 실제 경로(realpath)가 레포 루트 안이어야 한다.
     티켓 경로는 away.profile_tests로 티켓을 만들 때 고정하므로 이 함수를 쓰지 않는다."""
     try:
         block = kitlib.profile_block(kitlib.read(os.path.join(root, "CLAUDE.md")) or "")
@@ -235,69 +267,96 @@ def profile_tests(root):
     if not m:
         return None, "프로필 블록에 테스트 줄이 없습니다 (테스트 없이 배포하려면 `없음 (확인함)`으로 적어야 합니다)"
     value = m.group(1).strip()
-    if TEST_NONE.match(value):
+    if TEST_NONE.fullmatch(value):
         return [], "테스트 없음 (확인함)"
     if not value or value.startswith(("미정", "없음", "`미정", "`없음")):
-        return None, f"프로필의 테스트 줄이 확인되지 않은 값입니다 ({value or '빈 값'}). 테스트 명령이나 `없음 (확인함)`으로 채운 뒤 다시 실행하세요"
-    tests, last = [], 0
-    for span in re.finditer(r"`([^`]+)`", value):
-        outer = re.search(r"(?:^|\s)([^\s:`]+):\s*$", value[last:span.start()])   # 백틱 앞의 `폴더:`
-        last = span.end()
-        for part in re.split(r"\s+·\s+", span.group(1).strip()):
-            inner = None if outer else re.match(r"([^\s:]+):\s+(\S.*)$", part)
-            folder = outer.group(1) if outer else inner.group(1) if inner else "."
-            cmd = (inner.group(2) if inner else part).strip()
-            where = os.path.normpath(os.path.join(root, folder))
-            if os.path.isabs(folder) or ".." in folder.replace("\\", "/").split("/") or not os.path.isdir(where):
-                return None, f"프로필 테스트 줄의 폴더가 레포 안에 없습니다: {away.mask_text(folder, 80)}"
+        return None, f"프로필의 테스트 줄이 확인되지 않은 값입니다 ({away.mask_text(value, 80) or '빈 값'}). 테스트 명령이나 `없음 (확인함)`으로 채운 뒤 다시 실행하세요"
+    unread = "프로필 테스트 줄을 끝까지 해석하지 못했습니다 (명령은 `백틱` 안에, 여러 개는 ` · `로 나눠 적으세요): "
+    tests, pos = [], 0
+    while True:
+        item = TEST_ITEM.match(value, pos)
+        if not item:
+            return None, unread + away.mask_text(value[pos:], 80)
+        outer, pos = item.group(1), item.end()
+        for part in re.split(r"(?<!\S)·(?!\S)", item.group(2)):
+            part = part.strip()
+            inner = None if outer else re.match(r"([^\s:]*):(?:\s+(.*))?$", part)
+            folder = outer if outer else inner.group(1) if inner else "."
+            cmd = (inner.group(2) or "").strip() if inner else part
             if not cmd:
-                return None, "프로필 테스트 줄에 빈 명령이 있습니다"
+                return None, "프로필 테스트 줄에 빈 명령이 있습니다 (일부만 실행하지 않습니다)"
+            if not folder:
+                return None, "프로필 테스트 줄에 빈 폴더가 있습니다"
+            where = os.path.join(root, folder)
+            if (os.path.isabs(folder) or ".." in folder.replace("\\", "/").split("/") or not os.path.isdir(where)
+                    or not inside(root, where)):
+                return None, f"프로필 테스트 줄의 폴더가 레포 안에 없습니다: {away.mask_text(folder, 80)}"
             tests.append({"dir": folder, "cmd": cmd})
-    if not tests:
-        return None, "프로필 테스트 줄에서 명령을 읽지 못했습니다 (명령을 `백틱`으로 감싸 적으세요)"
-    return tests, "%d개" % len(tests)
-
-
-def inside(base, target):
-    base, target = os.path.realpath(base), os.path.realpath(target)
-    return target == base or target.startswith(base + os.sep)
+        if pos == len(value):
+            return tests, "%d개" % len(tests)
+        sep = TEST_SEP.match(value, pos)
+        if not sep or sep.end() == len(value):
+            return None, unread + away.mask_text(value[pos:], 80)
+        pos = sep.end()
 
 
 def outside_refs(assembly):
     """assembly가 자기 폴더 안의 파일만 쓰는가 → 어긋난 이유 또는 None (해시로 고정할 수 없는 입력은 받지 않는다).
-    심볼릭 링크, manifest(중첩 assembly 포함)의 템플릿·자산 목록·자산 경로와 `*.assets.json`의 자산 원본 경로가 assembly
-    폴더 밖을 가리키는 경우, 배포 때 명령을 실행해 만드는 자산(`executable`)을 막는다. 읽지 못하면 이유를 돌려준다."""
+    심볼릭 링크, manifest(중첩 assembly 포함)의 템플릿·자산 목록·자산 경로와 자산 목록의 자산 원본 경로가 assembly 폴더 밖을
+    가리키는 경우, 배포 때 명령을 실행해 만드는 자산(`executable`)을 막는다. 자산 목록은 manifest의 `cdk:asset-manifest`
+    아티팩트가 가리키는 파일(`properties.file`)과 이름이 `.assets.json`으로 끝나는 파일을 모두 읽는다 (합집합).
+    가리킨 목록이 없거나 읽지 못하거나 JSON이 아니면 이유를 돌려준다."""
     def bad(base, value):
         return not isinstance(value, str) or os.path.isabs(value) or not inside(assembly, os.path.join(base, value))
+
+    def load(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def asset_refs(doc, name):
+        """자산 목록의 (원본 경로들, 막는 이유)."""
+        refs = []
+        for kind, key in (("files", "path"), ("dockerImages", "directory")):
+            for asset in (doc.get(kind) or {}).values():
+                source = asset.get("source") or {}
+                if "executable" in source:
+                    return refs, "합성 결과의 자산이 배포 때 명령을 실행합니다 (executable): " + away.mask_text(name, 80)
+                refs += [source[key]] if key in source else []
+        return refs, None
+
+    def out_of(base, name, refs):
+        for ref in refs:
+            if bad(base, ref):
+                return f"합성 결과({away.mask_text(name, 80)})가 assembly 폴더 밖의 경로를 가리킵니다: {away.mask_text(str(ref), 80)}"
+        return None
 
     try:
         for base, dirs, files in os.walk(assembly):
             for name in dirs + files:
                 if os.path.islink(os.path.join(base, name)):
                     return "합성 결과(assembly)에 심볼릭 링크가 있습니다: " + away.mask_text(name, 80)
-            for name in files:
-                if name != "manifest.json" and not name.endswith(".assets.json"):
-                    continue
-                with open(os.path.join(base, name), encoding="utf-8") as f:
-                    doc = json.load(f)
+            lists = [name for name in files if name.endswith(".assets.json")]
+            if "manifest.json" in files:
                 refs = []
-                if name == "manifest.json":
-                    for artifact in (doc.get("artifacts") or {}).values():
-                        props = artifact.get("properties") or {}
-                        refs += [props[k] for k in ("templateFile", "file", "directoryName") if k in props]
-                        for entries in (artifact.get("metadata") or {}).values():
-                            refs += [e["data"]["path"] for e in entries if isinstance(e, dict) and e.get("type") == "aws:cdk:asset"
-                                     and isinstance(e.get("data"), dict) and "path" in e["data"]]
-                else:
-                    for kind, key in (("files", "path"), ("dockerImages", "directory")):
-                        for asset in (doc.get(kind) or {}).values():
-                            source = asset.get("source") or {}
-                            if "executable" in source:
-                                return "합성 결과의 자산이 배포 때 명령을 실행합니다 (executable): " + name
-                            refs += [source[key]] if key in source else []
-                for ref in refs:
-                    if bad(base, ref):
-                        return f"합성 결과({name})가 assembly 폴더 밖의 경로를 가리킵니다: {away.mask_text(str(ref), 80)}"
+                for artifact in (load(os.path.join(base, "manifest.json")).get("artifacts") or {}).values():
+                    props = artifact.get("properties") or {}
+                    refs += [props[k] for k in ("templateFile", "file", "directoryName") if k in props]
+                    for entries in (artifact.get("metadata") or {}).values():
+                        refs += [e["data"]["path"] for e in entries if isinstance(e, dict) and e.get("type") == "aws:cdk:asset"
+                                 and isinstance(e.get("data"), dict) and "path" in e["data"]]
+                    if artifact.get("type") == "cdk:asset-manifest":
+                        if bad(base, props.get("file")):
+                            return "합성 결과(manifest.json)의 자산 목록 경로가 없거나 assembly 폴더 밖입니다"
+                        lists.append(props["file"])
+                reason = out_of(base, "manifest.json", refs)
+                if reason:
+                    return reason
+            for name in dict.fromkeys(lists):   # 가리킨 목록이 없으면 OSError, JSON이 아니면 ValueError → 아래에서 이유로
+                listed = os.path.join(base, name)
+                refs, reason = asset_refs(load(listed), name)
+                reason = reason or out_of(os.path.dirname(listed), name, refs)
+                if reason:
+                    return reason
     except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
         return f"합성 결과의 manifest·자산 목록을 읽지 못했습니다 ({type(e).__name__})"
     return None
