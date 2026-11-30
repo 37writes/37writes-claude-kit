@@ -242,7 +242,8 @@ def policy_of(root, stack, cwd):
 
 TEST_LINE = re.compile(r"^- \*\*테스트\*\*:[ \t]*(.*)$", re.M)
 TEST_NONE = re.compile(r"`없음 \(확인함\)`|없음 \(확인함\)")
-TEST_ITEM = re.compile(r"(?:([^\s:`·,]+):[ \t]*)?`([^`]*)`")   # [폴더:] `명령`
+# 갈래 하나: [폴더: | 이름표 ]`명령`. 이름표는 콜론·백틱·가운뎃점·쉼표가 없는 설명(공백 가능)이고 백틱 앞에만 온다
+TEST_ITEM = re.compile(r"(?:([^\s:`·,]+):[ \t]*|([^`·,:]*[^`·,:\s])[ \t]*)?`([^`]*)`")
 TEST_SEP = re.compile(r"\s*[·,]\s*")
 
 
@@ -255,9 +256,11 @@ def profile_tests(root):
     """프로필 경로의 테스트 명령 → (명령 목록 [{dir, cmd}], 설명) 또는 (None, 이유).
     kit 프로필 블록 안의 `- **테스트**:` 줄만 읽고, **값 전체가 해석될 때만** 받는다 (일부만 실행하지 않는다). 줄 없음·빈 값·
     `미정`·맨 "없음"·해석 안 된 글자가 남음은 (None, 이유) → 배포하지 않는다 (테스트가 있는지 모르는 것을 통과로 치지 않는다).
-    값 전체가 정확히 `없음 (확인함)`일 때만 ([], 설명). 명령은 백틱 안에 적고 여러 개는 `·`나 `,`로 나눈다. 여러 갈래는 init의
-    형식 `폴더: 명령 · 폴더: 명령`(백틱 하나에 전부, 또는 갈래마다 `폴더: \`명령\``)을 읽는다. 폴더 없는 갈래는 레포 루트.
-    빈 명령·빈 폴더가 하나라도 있으면 줄 전체가 실패다. 폴더는 실제 경로(realpath)가 레포 루트 안이어야 한다.
+    값 전체가 정확히 `없음 (확인함)`일 때만 ([], 설명). 명령은 백틱 안에 적고 여러 개는 `·`나 `,`로 나눈다. 갈래 형식은 셋:
+    (a) `명령` (레포 루트) (b) 폴더: `명령`, 또는 백틱 하나 안의 `폴더: 명령 · 폴더: 명령` (그 폴더에서 실행)
+    (c) 이름표 `명령` (콜론 없는 설명. 레포 루트에서 실행, 백틱 안은 나누지 않고 통째로 명령, 이름표는 steps 표시에만 쓴다).
+    이름표는 백틱 앞에만 온다. 백틱 뒤에 남은 글자·빈 명령·빈 폴더가 하나라도 있으면 줄 전체가 실패다. 폴더는 실제 경로
+    (realpath)가 레포 루트 안이어야 한다. 실패 이유에는 줄의 글자를 싣지 않고 갈래 번호만 싣는다 (명령에 값이 섞일 수 있다).
     티켓 경로는 away.profile_tests로 티켓을 만들 때 고정하므로 이 함수를 쓰지 않는다."""
     try:
         block = kitlib.profile_block(kitlib.read(os.path.join(root, "CLAUDE.md")) or "")
@@ -270,33 +273,41 @@ def profile_tests(root):
     if TEST_NONE.fullmatch(value):
         return [], "테스트 없음 (확인함)"
     if not value or value.startswith(("미정", "없음", "`미정", "`없음")):
-        return None, f"프로필의 테스트 줄이 확인되지 않은 값입니다 ({away.mask_text(value, 80) or '빈 값'}). 테스트 명령이나 `없음 (확인함)`으로 채운 뒤 다시 실행하세요"
-    unread = "프로필 테스트 줄을 끝까지 해석하지 못했습니다 (명령은 `백틱` 안에, 여러 개는 ` · `로 나눠 적으세요): "
-    tests, pos = [], 0
+        return None, "프로필의 테스트 줄이 확인되지 않은 값입니다 (빈 값·미정·없음). 테스트 명령이나 `없음 (확인함)`으로 채운 뒤 다시 실행하세요"
+    form = "갈래마다 `명령`, 폴더: `명령`, 이름표 `명령` 중 하나로 적고 ` · `로 나눕니다. 백틱 뒤에는 글자를 두지 않습니다"
+    tests, pos, nth = [], 0, 0
     while True:
+        nth += 1
         item = TEST_ITEM.match(value, pos)
         if not item:
-            return None, unread + away.mask_text(value[pos:], 80)
-        outer, pos = item.group(1), item.end()
-        for part in re.split(r"(?<!\S)·(?!\S)", item.group(2)):
+            return None, f"프로필 테스트 줄의 {nth}번째 갈래를 해석하지 못했습니다 ({form})"
+        outer, label, pos = item.group(1), item.group(2), item.end()
+        if label and label.startswith(("미정", "없음")):
+            return None, f"프로필 테스트 줄의 {nth}번째 갈래가 확인되지 않은 값입니다 (미정·없음)"
+        # 이름표가 붙은 갈래는 백틱 안을 나누지 않는다 (명령 글자를 그대로 둔다)
+        parts = [item.group(3)] if label else re.split(r"(?<!\S)·(?!\S)", item.group(3))
+        for part in parts:
             part = part.strip()
-            inner = None if outer else re.match(r"([^\s:]*):(?:\s+(.*))?$", part)
+            inner = None if outer or label else re.match(r"([^\s:]*):(?:\s+(.*))?$", part)
             folder = outer if outer else inner.group(1) if inner else "."
             cmd = (inner.group(2) or "").strip() if inner else part
             if not cmd:
-                return None, "프로필 테스트 줄에 빈 명령이 있습니다 (일부만 실행하지 않습니다)"
+                return None, f"프로필 테스트 줄의 {nth}번째 갈래에 빈 명령이 있습니다 (일부만 실행하지 않습니다)"
             if not folder:
-                return None, "프로필 테스트 줄에 빈 폴더가 있습니다"
+                return None, f"프로필 테스트 줄의 {nth}번째 갈래에 빈 폴더가 있습니다"
             where = os.path.join(root, folder)
             if (os.path.isabs(folder) or ".." in folder.replace("\\", "/").split("/") or not os.path.isdir(where)
                     or not inside(root, where)):
-                return None, f"프로필 테스트 줄의 폴더가 레포 안에 없습니다: {away.mask_text(folder, 80)}"
-            tests.append({"dir": folder, "cmd": cmd})
+                return None, f"프로필 테스트 줄의 {nth}번째 갈래의 폴더가 레포 안에 없습니다"
+            test = {"dir": folder, "cmd": cmd}
+            if label:
+                test["label"] = label
+            tests.append(test)
         if pos == len(value):
             return tests, "%d개" % len(tests)
         sep = TEST_SEP.match(value, pos)
         if not sep or sep.end() == len(value):
-            return None, unread + away.mask_text(value[pos:], 80)
+            return None, f"프로필 테스트 줄의 {nth}번째 갈래 뒤에 해석하지 못한 글자가 있습니다 ({form})"
         pos = sep.end()
 
 
@@ -427,6 +438,8 @@ def run_profile(args, cwd, root):
     for test in tests:
         code, _ = run_logged(test["cmd"], os.path.join(root, test.get("dir") or "."), log, TEST_TIMEOUT, shell=True)
         shown = away.mask_text(test["cmd"], 200)
+        if test.get("label"):
+            shown = f"[{away.mask_text(test['label'], 40)}] {shown}"
         detail = f"{shown} → {'시간 초과·실행 실패' if code is None else code}"
         if code != 0:
             return failed("테스트", f"테스트 실패 ({detail})")
@@ -574,6 +587,8 @@ def run_ticket(args, cwd, root, st):
         where = os.path.join(root, test.get("dir") or ".")
         code, _ = run_logged(test["cmd"], where, log, TEST_TIMEOUT, shell=True)
         shown = away.mask_text(test["cmd"], 200)
+        if test.get("label"):
+            shown = f"[{away.mask_text(test['label'], 40)}] {shown}"
         steps.append({"name": "테스트", "ok": code == 0, "detail": f"{shown} → {'시간 초과·실행 실패' if code is None else code}"})
         if code != 0:
             return finish("blocked", 4, f"테스트 실패로 배포하지 않았습니다: {shown}", args, root, steps, log=log)

@@ -595,7 +595,12 @@ whole "한 백틱 안의 빈 중간 갈래" '- **테스트**: `web: touch ran-we
 whole "한 백틱 안의 빈 명령 갈래" '- **테스트**: `web: touch ran-web · tools:`'
 whole "빈 폴더" '- **테스트**: `: touch ran · web: touch ran-web`'
 whole "백틱 뒤에 남은 글자" '- **테스트**: `sh t.sh` 그리고 수동 확인'
-whole "백틱 앞에 해석 안 된 글자" '- **테스트**: 먼저 `sh t.sh`'
+whole "백틱 앞에 콜론이 낀 설명" '- **테스트**: 웹: 먼저 `sh t.sh`'
+whole "이름표 뒤 빈 백틱" '- **테스트**: 웹 `touch ran-web` · 도구 ``'
+whole "이름표 갈래의 백틱 뒤 글자" '- **테스트**: 웹 `sh t.sh` 통과 확인'
+whole "이름표만 있고 백틱 없음" '- **테스트**: `sh t.sh` · 수동 확인'
+whole "미정으로 시작하는 이름표" '- **테스트**: `sh t.sh` · 미정 `touch ran-web`'
+whole "이름표 안의 가운뎃점" '- **테스트**: 웹·앱 `sh t.sh`'
 whole "백틱 밖의 명령" '- **테스트**: `sh t.sh` · npm test'
 whole "끝에 남은 구분자" '- **테스트**: `sh t.sh` ·'
 whole "닫히지 않은 백틱" '- **테스트**: `sh t.sh` · `touch ran-web'
@@ -609,6 +614,53 @@ pfresh; branches; tests_md '- **테스트**: `inlink: touch ran-web`, `sh t.sh`'
 code "레포 안을 가리키는 링크 폴더 + 쉼표로 나눈 명령" 0 pdp
 [ -e "$P/web/ran-web" ] && [ -e "$P/ran" ] && [ "$(deploys)" = 1 ] && ok "값 전체가 해석되면 모두 실행 뒤 배포" || no "정상 줄인데 막힘" "$OUT"
 rm -f "$P/inlink"; branches
+
+# ── 이름표가 붙은 갈래: 이름표 `명령` (콜론 없는 설명, 레포 루트에서 실행, 백틱 안은 그대로) ──
+L="$T/labelfmt"; mkdir -p "$L/web"
+ptests() {  # ptests <테스트 줄 파일>: profile_tests 결과를 한 줄씩 (dir|label|cmd) 또는 "None|이유"
+  { echo '<!-- 37writes-kit:profile:start -->'; cat "$1"; echo '<!-- 37writes-kit:profile:end -->'; } > "$L/CLAUDE.md"
+  python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away_deploy
+tests, note = away_deploy.profile_tests(sys.argv[2])
+if tests is None:
+    print("None|" + note)
+for t in tests or []:
+    print("|".join([t["dir"], t.get("label", ""), t["cmd"]]))' "$S" "$L" 2>&1
+}
+cat > "$T/realline" <<'EOF'
+- **테스트**: 웹 `cd web && pnpm typecheck && pnpm test` · 인프라 `cd infra/p1 && pnpm typecheck && pnpm -s synth` · 도구 `cd tools && uv run --with pytest python -m pytest -q tests` · API 예시 `uv run --with 'jsonschema==4.20.0' python docs/api/check_examples.py`
+EOF
+cat > "$T/realwant" <<'EOF'
+.|웹|cd web && pnpm typecheck && pnpm test
+.|인프라|cd infra/p1 && pnpm typecheck && pnpm -s synth
+.|도구|cd tools && uv run --with pytest python -m pytest -q tests
+.|API 예시|uv run --with 'jsonschema==4.20.0' python docs/api/check_examples.py
+EOF
+GOT=$(ptests "$T/realline")
+[ "$GOT" = "$(cat "$T/realwant")" ] && ok "실제 프로필 줄(이름표 4갈래): 모두 레포 루트, 명령 글자 보존" || no "이름표 형식: $GOT"
+printf '%s\n' '- **테스트**: 웹 `echo a: b · c` · web: `pnpm test` · `sh t.sh`' > "$T/mixline"
+GOT=$(ptests "$T/mixline")
+[ "$GOT" = ".|웹|echo a: b · c
+web||pnpm test
+.||sh t.sh" ] && ok "이름표 + 폴더 + 맨 명령 혼합 (이름표 갈래의 백틱 안은 나누지 않음)" || no "혼합 형식: $GOT"
+for bad in '- **테스트**: 웹 `TOKEN=zzsecret sh t.sh` 통과 확인' '- **테스트**: 웹 `sh t.sh` · 도구 `` · `TOKEN=zzsecret true`' \
+           '- **테스트**: `TOKEN=zzsecret sh t.sh` · `zzsecret' '- **테스트**: 미정 `TOKEN=zzsecret sh t.sh`' \
+           '- **테스트**: `zzsecret/none: sh t.sh`' '- **테스트**: zzsecret: 설명 `sh t.sh`'; do
+  printf '%s\n' "$bad" > "$T/badline"; GOT=$(ptests "$T/badline")
+  case "$GOT" in
+    None*zzsecret*|None*"sh t.sh"*) no "실패 이유에 줄의 글자가 보임: $GOT" ;;
+    None\|*) ok "실패 이유에 명령 글자 없음 (${GOT%% (*})" ;;
+    *) no "받으면 안 되는 줄을 받음: $GOT" ;;
+  esac
+done
+printf '%s\n' '- **테스트**: 웹 `sh t.sh` · 도구 ``' > "$T/badline"; GOT=$(ptests "$T/badline")
+case "$GOT" in *"2번째 갈래"*) ok "실패 이유는 갈래 번호로" ;; *) no "갈래 번호 없음: $GOT" ;; esac
+pfresh; branches; tests_md '- **테스트**: 루트 확인 `sh t.sh` · web: `touch ran-web` · 도구 확인 `cd tools && touch ran-tools`'
+code "이름표 + 폴더 혼합 줄로 배포" 0 pdp
+[ -e "$P/ran" ] && [ -e "$P/web/ran-web" ] && [ -e "$P/tools/ran-tools" ] && [ "$(deploys)" = 1 ] && ok "이름표 갈래는 레포 루트에서, 폴더 갈래는 그 폴더에서 실행 뒤 배포" || no "혼합 줄인데 막힘" "$OUT"
+j "$OUT" 'any(s["name"] == "테스트" and s["detail"].startswith("[루트 확인] sh t.sh") for s in d["steps"])' && ok "steps에 이름표 표시" || no "steps에 이름표 없음" "$OUT"
+branches
 pfresh; tests_md '- **테스트**: `없음 (확인함)`'
 code "백틱으로 감싼 없음 (확인함)" 0 pdp
 
