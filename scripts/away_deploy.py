@@ -115,6 +115,10 @@ KINDS = re.compile(r"(AWS|Custom|Alexa)::\S+|Parameter|Output|Condition|Mapping|
 
 
 NOISE = re.compile(r"✨|There were no differences|Hold on while|start: |success: |Synthesis time|\(NOTE: ")
+NOISE_EXACT = {"AI agent detected"}   # 줄 전체가 정확히 이 글자일 때만 (실제 CDK CLI가 에이전트 환경에서 맨 앞에 찍는다)
+STACK_HEAD = re.compile(r"Stack \S+( \(aws://\d{12}/[a-z0-9-]+\))?")   # 실제 출력은 이름 뒤에 (aws://계정/리전)이 붙는다
+# CDK가 일부 변경을 감췄다는 줄 (--strict 없이 한글 등 비ASCII 글자가 든 변경). 감춘 변경이 있으면 통과시키지 않는다
+OMITTED = re.compile(r"^\s*Omitted \d+ changes\b", re.M)
 
 
 def unread_lines(out):
@@ -139,7 +143,7 @@ def unread_lines(out):
                 under_change = True
                 continue
             bad.append(line)
-        elif text in SECTIONS or re.fullmatch(r"Stack \S+", text) or NOISE.match(text):
+        elif text in SECTIONS or STACK_HEAD.fullmatch(text) or text in NOISE_EXACT or NOISE.match(text):
             continue
         else:
             bad.append(line)
@@ -180,6 +184,8 @@ def inspect_diff(out):
             found.append(name)
     if found:
         return "danger", ", ".join(found), counts
+    if OMITTED.search(out):
+        return "unknown", "cdk diff가 일부 변경을 감췄습니다 (Omitted … changes). 감춘 변경이 있으면 배포하지 않습니다", counts
     bad = unread_lines(out)
     if bad:
         return "unknown", f"cdk diff에 해석하지 못한 줄이 있습니다: {away.mask_text(bad[0], 80)}", counts
@@ -470,8 +476,9 @@ def run_profile(args, cwd, root):
         steps.append({"name": "대상", "ok": True, "detail": f"{env[0]} · {env[1]}"})
 
         # 4. 변경 검사
+        # --strict: 없으면 CDK가 비ASCII 글자(한글 설명·환경 변수)가 든 변경을 "Omitted N changes"로 감춘다 → 전부 보고 검사한다
         target = [args.stack, "--app", assembly, "--exclusively"]
-        code, out = run_logged(CDK + ["diff"] + target + profile, cwd, log, DIFF_TIMEOUT)
+        code, out = run_logged(CDK + ["diff"] + target + ["--strict"] + profile, cwd, log, DIFF_TIMEOUT)
         if code != 0:
             return failed("cdk diff", "cdk diff 실패 (%s)" % ("시간 초과·실행 실패" if code is None else f"끝 코드 {code}"))
         verdict, detail, counts = inspect_diff(out)

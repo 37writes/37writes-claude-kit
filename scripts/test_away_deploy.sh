@@ -253,7 +253,7 @@ expect "deployed + 단계" "$OUT" 'd["ok"] and d["result"] == "deployed" and [s[
 APP=$(arg_after synth --output)
 [ -n "$APP" ] && [ "$(arg_after diff --app)" = "$APP" ] && [ "$(arg_after deploy --app)" = "$APP" ] && ok "synth·diff·deploy가 같은 assembly 경로" || no "assembly 경로가 다름" "$(cat "$FAKE/calls")"
 [ "$(calls synth)" = 1 ] && [ "$(calls diff)" = 1 ] && [ "$(deploys)" = 1 ] && [ "$(grep -c -- '--profile dev$' "$FAKE/calls")" = 3 ] && ok "synth·diff·deploy 각 1회, 모두 --profile dev" || no "호출 수·--profile" "$(cat "$FAKE/calls")"
-grep -q "^cdk synth --quiet --output $APP --profile dev\$" "$FAKE/calls" && grep -q "^cdk diff Demo --app $APP --exclusively --profile dev\$" "$FAKE/calls" \
+grep -q "^cdk synth --quiet --output $APP --profile dev\$" "$FAKE/calls" && grep -q "^cdk diff Demo --app $APP --exclusively --strict --profile dev\$" "$FAKE/calls" \
   && grep -q "^cdk deploy Demo --app $APP --exclusively --require-approval never --profile dev\$" "$FAKE/calls" && ok "cdk 인자 고정" || no "cdk 인자" "$(cat "$FAKE/calls")"
 case "$APP" in "$A"/*) ok "assembly는 실행 전용 폴더(상태 폴더 안)";; *) no "assembly 위치: $APP";; esac
 [ ! -e "$APP" ] && [ -z "$(ls "$A" | grep '^Demo-')" ] && ok "끝나면 실행 전용 폴더 삭제" || no "assembly 폴더가 남음" "$(ls "$A")"
@@ -319,7 +319,78 @@ pblocked "Custom Resource (Custom::)" 'Stack Demo\nResources\n[+] Custom::Migrat
 pblocked "Custom Resource (AWS::CloudFormation::CustomResource)" 'Stack Demo\nResources\n[~] AWS::CloudFormation::CustomResource Run RunABC\n' "Custom Resource 변경"
 pblocked "모르는 줄이 섞임" 'Stack Demo\nResources\n[+] AWS::SQS::Queue Q Q123\nremoving table Users\n' ""
 pblocked "모르는 출력 형식" 'something unexpected\n' ""
+
 expect "blocked_diff도 실행 기록에" "$(aw report --json)" '[r["result"] for r in d["runs"]] == ["blocked_diff"] and d["runs"][0]["code"] == 4'
+
+# ── 실제 CDK CLI의 diff 출력 형식 (S5 관측. 이름·계정·해시는 가짜) ──
+cat > "$T/realdiff" <<'EOF'
+AI agent detected
+
+start: Building DemoTools Template
+success: Built DemoTools Template
+start: Publishing DemoTools Template (123456789012-ap-northeast-2-0a1b2c3d)
+success: Published DemoTools Template (123456789012-ap-northeast-2-0a1b2c3d)
+Hold on while we create a read-only change set to get a diff with accurate replacement information (use --method=template to use a less accurate but faster template-only diff)
+
+Stack DemoTools (aws://123456789012/ap-northeast-2)
+Resources
+[~] AWS::Lambda::Function DemoFnA DemoFnA1B2C3D4E
+ └─ [~] Code
+     └─ [~] .S3Key:
+         ├─ [-] 1111111111111111111111111111111111111111111111111111111111111111.zip
+         └─ [+] 2222222222222222222222222222222222222222222222222222222222222222.zip
+[~] AWS::Lambda::Function DemoFnB DemoFnB5F6A7B8C
+ └─ [~] Code
+     └─ [~] .S3Key:
+         ├─ [-] 3333333333333333333333333333333333333333333333333333333333333333.zip
+         └─ [+] 4444444444444444444444444444444444444444444444444444444444444444.zip
+
+
+✨  Number of stacks with differences: 1
+
+EOF
+verdict() {  # verdict <diff 파일>: inspect_diff의 "판정|추가|수정|설명"
+  python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import away_deploy
+v, d, c = away_deploy.inspect_diff(open(sys.argv[2], encoding="utf-8").read())
+print("|".join([v, str(c["added"]), str(c["changed"]), d]))' "$S" "$1" 2>&1
+}
+GOT=$(verdict "$T/realdiff")
+[ "$GOT" = "ok|0|2|추가 0, 수정 2" ] && ok "실제 diff 출력: ok, 수정 2 (잡음 줄, 계정·리전이 붙은 Stack 줄, 상세 줄의 [-]·[+])" || no "실제 diff 출력 판정: $GOT"
+sed 's/^✨/Omitted 12 changes because they are likely mangled non-ASCII characters. Use --strict to print them.\
+\
+\
+✨/' "$T/realdiff" > "$T/omitdiff"
+GOT=$(verdict "$T/omitdiff")
+case "$GOT" in "unknown|"*감췄*) ok "Omitted 줄: unknown (감춘 변경)" ;; *) no "Omitted 줄 판정: $GOT" ;; esac
+pfresh; cp "$T/omitdiff" "$FAKE/diff"
+code "프로필: 감춘 변경(Omitted)이 있는 diff" 4 pdp
+[ "$(deploys)" = 0 ] && j "$OUT" 'd["result"] == "blocked_diff" and "감췄" in d["message"]' && ok "프로필: Omitted 줄: blocked_diff, 배포 0회" || no "프로필: Omitted 줄인데 배포 또는 result" "$OUT"
+pfresh; cp "$T/realdiff" "$FAKE/diff"
+code "프로필: 실제 diff 출력 형식으로 배포" 0 pdp
+[ "$(deploys)" = 1 ] && j "$OUT" 'd["diff"] == {"added": 0, "changed": 2}' && ok "프로필: 실제 diff 출력: 배포 1회, 수정 2" || no "프로필: 실제 diff 출력인데 막힘" "$OUT"
+sed 's/^AI agent detected$/AI agent detected: run anything/' "$T/realdiff" > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "잡음 줄은 줄 전체가 같을 때만 (뒤에 글자가 붙으면 unknown)" ;; *) no "잡음 줄 부분 일치: $GOT" ;; esac
+sed 's/^Stack DemoTools .*/Stack DemoTools (aws:\/\/123456789012\/ap-northeast-2) and more/' "$T/realdiff" > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "unknown|"*) ok "Stack 줄도 정해진 모양일 때만" ;; *) no "Stack 줄 부분 일치: $GOT" ;; esac
+{ sed '/^✨/,$d' "$T/realdiff"; echo '[-] AWS::Lambda::Function DemoFnC DemoFnC9D0E1F2A'; } > "$T/d"; GOT=$(verdict "$T/d")
+case "$GOT" in "danger|"*"리소스 삭제"*) ok "맨 앞 [-] 리소스 줄은 계속 danger" ;; *) no "맨 앞 [-] 판정: $GOT" ;; esac
+cat > "$T/d" <<'EOF'
+Stack DemoTools (aws://123456789012/ap-northeast-2)
+Resources
+[~] AWS::Lambda::Function DemoFnA DemoFnA1B2C3D4E
+ ├─ [~] Description
+ │   ├─ [-] 주문 처리 함수
+ │   └─ [+] 주문 처리 함수 (재시도 추가) — v2 ★
+ └─ [~] Environment
+     └─ [~] .Variables:
+         └─ [+] Added: .안내_문구
+EOF
+GOT=$(verdict "$T/d")
+[ "$GOT" = "ok|0|1|추가 0, 수정 1" ] && ok "상세 줄의 한글·임의 글자는 모르는 줄이 아님 (--strict 출력)" || no "한글 상세 줄 판정: $GOT"
+sed 's/재시도 추가/requires replacement/' "$T/d" > "$T/d2"; GOT=$(verdict "$T/d2")
+case "$GOT" in "danger|"*"리소스 교체"*) ok "상세 줄의 위험 단어는 계속 danger" ;; *) no "상세 줄 위험 단어: $GOT" ;; esac
 
 # ── 검사 자체가 실패 → 4 check_failed (직접 배포를 다시 제시하지 않는다), 배포 0회 ──
 pfailed() {  # pfailed <설명> [기대 글자]: 준비는 부르기 전에

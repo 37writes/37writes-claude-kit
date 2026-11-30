@@ -60,7 +60,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - Lambda 코드 변경이 실행 때 데이터를 지우는 경우는 diff로 알 수 없다 (Custom Resource는 막는다).
 - 배포된 스택의 드리프트, 다른 세션의 동시 배포.
 - 프로필 줄을 에이전트가 고쳐 커밋하면 통과한다. HEAD 대조는 커밋 안 된 수정만 막고, 사용자가 자리에 있는지·이 실행을 승인했는지는 증명하지 못한다 (best-effort, harness 규칙에 의존).
-- 실제 CDK diff 출력이 검사기의 아는 줄 형식과 달라 늘 `blocked_diff`가 되면 창이 줄지 않는다 (S5에서 확인).
+- 실제 CDK diff 출력이 검사기의 아는 줄 형식과 달라 늘 `blocked_diff`가 되면 창이 줄지 않는다 → S5에서 실제로 그랬다. 실제 출력에는 맨 앞 `AI agent detected` 줄, `Stack <이름> (aws://계정/리전)` 꼴의 제목, 상세 줄의 `[-]`·`[+]`(값 바뀜), 비ASCII 글자가 든 변경을 감췄다는 `Omitted N changes …` 줄이 있다. 4차 수정: 잡음 줄과 제목은 줄 전체가 정해진 모양일 때만 받고, 프로필 경로의 `cdk diff`에 `--strict`를 붙여 감춘 변경을 전부 보며, 그래도 `Omitted … changes`가 나오면 `blocked_diff`다. `--strict`는 `AWS::CDK::Metadata` 변경과 bootstrap 버전 규칙도 보이게 하므로 그쪽에서 모르는 줄이 나오면 다시 막힌다 (다음 실사용에서 확인). 티켓 경로의 diff 인자는 그대로다 (`cdk diff <스택> --exclusively`가 기존 계약·테스트로 고정. 감춘 변경이 있으면 막히는 쪽).
 - Bash 훅이 묻지 않아도 Claude Code 자체 권한 창은 따로 뜰 수 있다 (S5에서 구분해 확인).
 - 예전 버전 폴더(플러그인 캐시)의 guard·실행기는 예전 동작 그대로다.
 - diff 검사는 변경 줄 아래 들여 쓴 상세 줄에서 위험 단어만 찾고 그 줄의 문법은 검증하지 않는다 (S4 F4. 실제 CDK diff 출력을 본 뒤 S5에서 정한다).
@@ -85,6 +85,7 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - [x] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
   - 결과: 검증자 Codex `global.openai.gpt-6.2-astra`, Dispatch `ctx_66d437b444ed`, 보고서 `docs/plans/2026-11-30-guard-relax/validation-codex.md`. 지정 테스트는 모두 통과했고 결함 F1~F9 중 F1(테스트 줄 미정을 통과로 침)·F2(모드 확인과 배포 시작 분리)·F3(assembly 밖 입력)·F5(여러 갈래 테스트)·F6(리소스 이름 오탐)·F7(줄을 누가 적는지)·F8(README 실행 예시)·F9(`active()` 호환 설명)를 고쳤다 (`test_away_deploy.sh` 323개, `test_away.sh` 247개). F4(변경 줄 아래 상세 줄의 문법 검증)는 보류: 실제 CDK diff 출력 형식을 모르는 채로 문법을 정하면 늘 `blocked_diff`가 될 수 있어 S5에서 출력을 본 뒤 정한다. 재검증(Dispatch ctx_05b96c87af4d) R1~R6 중 R1·R2·R3·R5·R6 수정, R4 는 한계로 기록 (R1: 추가·수정 줄에서 이름 토큰 둘까지만 빼고 뒤의 글자는 검사, R2: manifest의 `cdk:asset-manifest`가 가리킨 자산 목록을 따라 읽음, R3: 테스트 줄은 값 전체가 해석될 때만·폴더는 realpath가 레포 안, R5: 시간 제한 뒤 기다리지 않음, R6: `mode_now`가 비정상 숫자를 판정 불가로)
 - [ ] S5. 실사용 확인 — 나 — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
+  - 관측 (2026-11-30, 실제 CDK CLI·실제 스택): 1차 실행은 테스트 실패로 `check_failed`. 2차 실행은 테스트 6갈래·synth·계정 리전 대조를 통과하고 `cdk diff` 검사에서 `blocked_diff` (잡음 줄 `AI agent detected`와 `Omitted N changes` 줄). 4차 수정 커밋(`fix(away): 실제 cdk diff 출력 형식 받기`)으로 고쳤다.
 
 ## 완료 기준
 - newOpen에서 프로필에 적은 스택의 추가·수정뿐인 배포가 kit 확인 창 없이 끝나고 상단바 앱 "실행된 배포"에 남는다.
