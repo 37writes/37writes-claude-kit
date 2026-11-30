@@ -115,6 +115,6 @@ types/index.d.ts                 패널의 $.state 계약 (plugin.json "types")
 - 애드센스: 개인 도메인 구매(Cloudflare Registrar 추천) 후 블로그에 연결
 - `/kit:release`: 첫 실제 배포(Amplify, exe, 앱) 때 절차 확정
 - 윈도우 실기 테스트: 훅(py.sh, 인코딩), commit-msg 훅, Git Bash 경로
-- CDK diff 검사: 변경 줄 아래 들여 쓴 상세 줄의 문법 검증 (실제 CDK diff 출력을 본 뒤 정한다, guard 완화 S4 F4)
+- 검사 통과 CDK 배포 (0.25.0, 첫 실배포는 2026-11-30 newOpen 스택 하나): 변경 줄 아래 상세 줄의 문법 검증(지금은 위험 단어만, S4 F4), 삭제가 든 diff를 실제 스택으로 확인(시험용 스택이 생기면), 자리 비움 티켓 경로의 `cdk diff`에 `--strict`가 없어 한글이 든 변경은 `Omitted` 줄로 막힘(티켓 인자 계약 결정), 앱·보고의 `blocked_diff`·`check_failed` 한글 표시
 - guard 별도 기획 후보: AWS 삭제 동사(`terminate-`·`remove-`·`purge-`)와 전역 옵션이 낀 IAM 명령 누락, 기밀 파일 전송(`curl --data-binary @.env`, `gh gist create .env`, `cat ~/.aws/credentials`), `rm -r` 절대 경로, git 훅 시크릿 검사
 - 워커 완료 보고: Kimi(opencode) 워커의 `orca orchestration send` 권한 창, 보고 본문 백틱의 명령 치환 → 작업 지시 문구·opencode 권한 설정·보고 명령 `approve` 범위 중 무엇으로 풀지

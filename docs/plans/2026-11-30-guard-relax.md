@@ -1,7 +1,7 @@
 ---
 title: guard 완화 (승인한 CDK 배포의 중복 확인 창과 글자 오탐 줄이기)
 date: 2026-11-30
-status: in-progress
+status: done
 tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확인 범위를 바꾼다 (배포 확인 창 일부 제거)
 ---
 
@@ -84,8 +84,9 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
   - 결과: `claude plugin validate .` 통과, harness 163줄("push와 배포"에 2줄), 프로필 줄 예시는 기획서·init·README가 같은 글자(실행기 테스트의 줄 형식과 같음). CLAUDE.md 남은 일의 "guard 완화"는 별도 기획 후보로 교체, 버전 0.25.0
 - [x] S4. 독립 검증 — Validator (Coder와 다른 모델) — 테스트 6종 재실행, 변경 범위 확인, 직접 고른 실패 시나리오 1~3개
   - 결과: 검증자 Codex `global.openai.gpt-6.2-astra`, Dispatch `ctx_66d437b444ed`, 보고서 `docs/plans/2026-11-30-guard-relax/validation-codex.md`. 지정 테스트는 모두 통과했고 결함 F1~F9 중 F1(테스트 줄 미정을 통과로 침)·F2(모드 확인과 배포 시작 분리)·F3(assembly 밖 입력)·F5(여러 갈래 테스트)·F6(리소스 이름 오탐)·F7(줄을 누가 적는지)·F8(README 실행 예시)·F9(`active()` 호환 설명)를 고쳤다 (`test_away_deploy.sh` 323개, `test_away.sh` 247개). F4(변경 줄 아래 상세 줄의 문법 검증)는 보류: 실제 CDK diff 출력 형식을 모르는 채로 문법을 정하면 늘 `blocked_diff`가 될 수 있어 S5에서 출력을 본 뒤 정한다. 재검증(Dispatch ctx_05b96c87af4d) R1~R6 중 R1·R2·R3·R5·R6 수정, R4 는 한계로 기록 (R1: 추가·수정 줄에서 이름 토큰 둘까지만 빼고 뒤의 글자는 검사, R2: manifest의 `cdk:asset-manifest`가 가리킨 자산 목록을 따라 읽음, R3: 테스트 줄은 값 전체가 해석될 때만·폴더는 realpath가 레포 안, R5: 시간 제한 뒤 기다리지 않음, R6: `mode_now`가 비정상 숫자를 판정 불가로)
-- [ ] S5. 실사용 확인 — 나 — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
+- [x] S5. 실사용 확인 — 지휘 세션 (사용자 지시로 대신 실행) — newOpen 프로필에 스택 하나를 적고 추가·수정뿐인 배포 1회: kit 확인 사유가 안 뜨는지, Claude Code 자체 권한 창 여부, 배포된 계정·리전, 앱의 "실행된 배포" 기록. 삭제가 든 diff에서 멈추는지
   - 관측 (2026-11-30, 실제 CDK CLI·실제 스택): 1차 실행은 테스트 실패로 `check_failed`. 2차 실행은 테스트 6갈래·synth·계정 리전 대조를 통과하고 `cdk diff` 검사에서 `blocked_diff` (잡음 줄 `AI agent detected`와 `Omitted N changes` 줄). 4차 수정 커밋(`fix(away): 실제 cdk diff 출력 형식 받기`)으로 고쳤다. 3차 실행(`--strict` 적용 뒤)은 수정 18로 읽혔지만 `Template` 절의 설명 변경 줄(`[~] Description Description: … to …`, 배포된 템플릿의 한글 설명이 `?`로 저장돼 있어 평소에는 감춰지던 변경)을 몰라 다시 `blocked_diff` → 5차 수정 커밋(`fix(away): 템플릿 설명 변경 줄 받기`): Template 절 안의 그 줄만 받고(개수·위험 단어 검사에서 제외) 그 절의 다른 항목은 계속 막는다.
+  - 결과 (2026-11-30): 4차 실행에서 `deployed` (추가 0, 수정 17, 프로필 줄의 계정·리전과 같은 스택 ARN, 배포 약 18초). kit 확인 창과 Claude Code 권한 창은 네 번 모두 뜨지 않았다. synth한 assembly를 `--app`으로 다시 써서 자산(Lambda 코드 둘)까지 올라갔고, 실행 기록 4건(`check_failed`·`blocked_diff` 둘·`deployed`)이 `away.py report`에 남았다. 프로필 줄은 사용자가 고른 값으로 대상 레포 작업 브랜치에 커밋했다. 확인하지 않은 것: 삭제가 든 diff는 실제 스택에 돌리지 않고(검사가 놓치면 회사 리소스가 지워진다) 실제 `--strict` 출력에 삭제·교체·IAM 줄을 넣어 `danger` 판정만 확인했다. 상단바 앱 화면, 배포 뒤 핵심 기능 확인(대상 프로젝트 몫)
 
 ## 완료 기준
 - newOpen에서 프로필에 적은 스택의 추가·수정뿐인 배포가 kit 확인 창 없이 끝나고 상단바 앱 "실행된 배포"에 남는다.
@@ -98,5 +99,9 @@ tier: T2               # 여러 프로젝트에 걸리는 훅·실행기의 확�
 - 롤백: 프로필 줄을 지우면 예전 동작. 코드 롤백은 `git revert`.
 
 ## 남은 일
-- diff 검사: 변경 줄 아래 들여 쓴 상세 줄의 문법 검증 (S4 F4, S5에서 실제 CDK diff 출력을 본 뒤 정한다)
+- diff 검사: 변경 줄 아래 들여 쓴 상세 줄의 문법 검증 (S4 F4). 실제 출력의 상세 줄은 트리 문자 + `[~]`·`[-]`·`[+]` + 속성 이름·값이었다. 지금은 위험 단어만 찾는다
+- 삭제가 든 diff를 실제 스택으로 확인 (안전한 시험용 스택이 생기면)
+- 자리 비움 티켓 경로의 `cdk diff`에는 `--strict`가 없어 한글이 든 변경이 있으면 `Omitted` 줄로 막힌다 (티켓 인자 계약을 바꾸는 결정 필요)
+- 앱·`away.py` 보고가 `blocked_diff`·`check_failed`를 영문 그대로 보인다
+- 다른 스택으로 넓히기는 스택마다 프로필 줄을 사용자가 정한다
 - 별도 기획 후보: AWS 삭제 동사(`terminate-`·`remove-`·`purge-`)와 전역 옵션이 낀 IAM 명령 누락, 기밀 파일 전송(`curl --data-binary @.env`, `gh gist create .env`, `cat ~/.aws/credentials`), `rm -r` 절대 경로, git 훅 시크릿 검사
